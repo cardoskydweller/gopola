@@ -3,6 +3,70 @@
 What changed in each version, and why. Every feature here was built after a real question went unanswered, so each
 entry names the question.
 
+## 0.21.1 — 2026-12-03
+
+A fix release. After updating, run `gopola index`, `gopola embed` and `gopola ask --setup` once each (the first two are
+explained below).
+
+**Fixed: a turn kept only its last text.** `search` and `show` missed what a reply said before its last text block: a
+concession, a first answer. Every block is kept now. `recent`, `timeline` and `summarize` still show the last record's
+text as the closing line. `ask` still scores and quotes a turn by its prompt and closing block. On the whole reply,
+its eval fell to 17 of 60 right first turns and 9 of 27 key sentences (rule A). On the closing block, it gave 20 of 60
+and 17 of 29. Against 0.21.0, it gave 3 wrong first cites (was 2) and 44 of 68 good outcomes (the same). The eval
+searches only turns from before 2026-11-16, so the extra wrong cite comes from 0.21.1's search, which now reads every
+block of a reply. The median time was 1.79 s (was 1.83 s), and the slowest question took 12.30 s (was 10.98 s). 0.21.1
+reads every transcript once more (schema 11): run `gopola index` once after updating (about 40 s on 470 transcripts).
+If you leave it to the hooks, each of the first prompts waits up to 15 s for it, and the first session may start with
+no start block. Then run `gopola embed` (a few minutes): it embeds the start of each reply, and for a reply with several blocks that
+start is now the first block.
+
+**Fixed: `summarize` never stored a summary.** `claude -p --bare` reads only an API key, never your login, so it
+failed with `Not logged in`, and gopola printed only stderr, which was empty. `summarize` now runs
+`claude -p --safe-mode`, which uses your own login, and gives the call 90 s. When it gives up, it ends the whole process
+group that it started. A failed or timed-out `--auto` run is recorded, and `doctor` shows it until the next summary is
+stored. In a hook the call gets what is left of 110 s after the `index` run, at most 90 s, and is not started with
+under 15 s left (that is a recorded failure too). The digest is redacted for secrets before it is sent. Now that it works,
+each long session costs one Sonnet call per 20 turns and one at its end. Ctrl-C on a
+`summarize` that you ran by hand ends gopola but not the one call that it started.
+
+**Fixed: wrong or unsafe output.**
+- `handback` and `dispatches` took the harness's "has not reported yet" notice for a report.
+- `weight` printed zshguard's `env-dump`, `pipe-exit` and `destructive` rules as `?`; it knows zshguard 0.16.0's names.
+- Twenty commands, and gopola's own error line, printed terminal escapes from transcripts, commits, files and model
+  summaries as they were. Every command now writes control, bidi and invisible characters out as `\u{…}` (emoji
+  presentation selectors U+FE0E and U+FE0F, the two joiners and the soft hyphen stay, because they shape text; the
+  selectors U+FE00 to U+FE0D are always written out; a run of selectors, joiners and soft hyphens, and a joiner after
+  an ASCII character, a space or a braille blank, are written out, because they can carry hidden data). Every `--json` document
+  writes them as `\u` escapes, so a script reads back the stored text unchanged. `ask --json` is the exception: its
+  answer already holds the written-out text (`\u{1b}` as six characters), so `jq -r` prints it safely.
+- `show`, `summarize` and the other commands that take a session prefix read `%` and `_` as wildcards. The prefix is
+  plain text now.
+- A session id or a time with a non-ASCII character could panic; ids and times are cut by characters now. A search row
+  is deleted by an exact id range, not by a pattern.
+- `gopola search help` and `gopola ask what version …` ran the `help` and `version` commands. They are commands only as
+  the first word now, and `--` ends the flags. `search` and `ask` refuse a flag they do not read (exit 2, naming it);
+  to look for a word that starts with `-`, put it after `--`.
+- `ask --setup` failed on a data path with a backslash or a newline.
+- `ask` scored sentences that it never printed; it scores them only for the turn that it cites.
+- `eval ask`'s sentences error did not name its entry.
+
+**Changed (security): session text stays on this Mac.** `GOPOLA_OLLAMA` must name this Mac (`localhost`, an address in
+`127.0.0.0/8` or `::1`). A remote server is used only when `GOPOLA_OLLAMA_REMOTE=1` is set and the address starts with
+`https://`; gopola now carries TLS for that case (ureq's rustls with the system trust store: macOS's own, or the system's on Linux). Otherwise it refuses and
+says why, and `doctor` names a remote host. A name that resolves to this Mac, such as an `/etc/hosts` alias, counts as
+remote. Any message that names the address prints only its scheme, host and port, never a password or token: put
+credentials in the address percent-encoded (`%2F` for `/`, `%40` for `@`), or an unescaped `/`, `?` or `#` ends the host
+and the `@` after it makes the address unreadable: gopola refuses it and prints none of it.
+
+**Changed (security): `ask` checks its model.** `ask --setup` checks the model file's sha256 and writes
+`<model>.checked` (the file's size, mtime and inode); every `ask` compares them before it loads the file, and refuses a
+file that has changed, naming `gopola ask --setup`. A setup that finds the wrong hash also removes an older stamp. After
+updating from 0.21.0, the first `ask` asks for one `gopola ask --setup` (about 2 s; nothing is downloaded).
+
+**Changed: `cargo audit` is clean.** `Cargo.lock` takes `cookie` 0.18.3, `url` 2.5.9 and `form_urlencoded` 1.2.3.
+Neither crate was compiled into gopola. A source-scan test now fails on a raw JSON print or a bare-variable print in
+`src/`, so a command added later cannot skip the written-out characters.
+
 ## 0.21.0 — 2026-11-18
 
 **New: `ask`.** The question: what did we decide about X, answered in one command and without a chat model? `search`

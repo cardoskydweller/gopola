@@ -196,10 +196,13 @@ became 1.1 GB) and reads the copy once the original is gone ([reference](docs/re
 
 ## Privacy
 
-Nothing leaves your machine except session summaries (see "Model calls") and the one-time reranker download. With
-the Stop and SessionEnd hooks installed, a summary is sent on its own once a session reaches 20 turns. To keep
-everything local, leave out the two `summarize --auto` hooks; `embed` and `friction` talk only to a local Ollama. `ask`
-sends nothing; `ask --setup` makes one request to Hugging Face, to download the model.
+Nothing leaves your machine except session summaries (see "Model calls"), the one-time reranker download and, only if
+you opt in, text sent to an `https://` Ollama on another machine. With the Stop and SessionEnd hooks installed, a
+summary is sent on its own once a session reaches 20 turns. To keep everything local, leave out the two
+`summarize --auto` hooks; `embed` and `friction` talk only to the Ollama that `GOPOLA_OLLAMA` names, and gopola refuses
+any address that is not this Mac unless `GOPOLA_OLLAMA_REMOTE=1` is set and the address starts with `https://` (then
+`doctor` names the host). `ask` sends nothing; `ask --setup` makes one request to Hugging Face, to download the model,
+and checks the file's sha256 before `ask` will load it.
 
 - Text inside `<private>…</private>` in a prompt or reply is stored as `[private]`, so it is never searchable and
   never sent to a model.
@@ -212,8 +215,8 @@ sends nothing; `ask --setup` makes one request to Hugging Face, to download the 
 gopola works with no model at all. Four optional features use one:
 
 - **Summaries (cloud).** `gopola summarize <session>` sends a digest gopola already holds (prompts, closing lines,
-  files, commit subjects; capped near 3k tokens) through `claude -p` and stores three lines: `asked:`, `done:`,
-  `next:`. The Stop hook calls it only when a session has reached 20 turns and grown by 20 since its last summary,
+  files, commit subjects; capped near 3k tokens) through `claude -p --safe-mode` (your own Claude login; the call gets
+  90 s) and stores three lines: `asked:`, `done:`, `next:`. The Stop hook calls it only when a session has reached 20 turns and grown by 20 since its last summary,
   so short sessions cost nothing. The default model is Sonnet; pass `--model` for a stronger one.
 - **Meaning search (local).** `gopola embed` sends each turn to a local [Ollama](https://ollama.com) (`ollama pull
   embeddinggemma-2:270m` first) and stores the vector in the same database. Unchanged turns are never embedded twice. `search` then ranks by words and meaning
@@ -247,7 +250,8 @@ gopola works with no model at all. Four optional features use one:
 | `GOPOLA_DB` | `~/.local/share/gopola/gopola.db` | the index |
 | `GOPOLA_PROJECTS` | `~/.claude/projects` | where transcripts are read from |
 | `GOPOLA_EXCLUDED_PROJECTS` | none | comma-separated project names or path fragments to skip |
-| `GOPOLA_OLLAMA` | `http://localhost:11434` | the Ollama server for meaning search, `ask` and `friction` |
+| `GOPOLA_OLLAMA` | `http://localhost:11434` | the Ollama server for meaning search, `ask` and `friction`; it must be this Mac unless the next row is set. Put credentials in the address percent-encoded (`%2F` for `/`, `%40` for `@`), because an unescaped `/`, `?` or `#` ends the host; messages never print them |
+| `GOPOLA_OLLAMA_REMOTE` | unset | `1` lets `GOPOLA_OLLAMA` name another machine, over `https://` only (checked against the system trust store); `doctor` names the host |
 | `GOPOLA_EMBED_MODEL` | `embeddinggemma-2:270m` | the embedding model |
 | `GOPOLA_SYSCTL` | `/usr/sbin/sysctl` | the program that `friction` runs to read the Mac's memory pressure; set, it is also the pressure source on a machine that is not macOS |
 | `CLAUDE_PROJECT_DIR` | the launch directory | overrides the project for scripted sessions |

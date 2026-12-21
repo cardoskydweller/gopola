@@ -9,7 +9,7 @@
 //! hooks' own `hook_success` rows and is not read.
 
 use crate::cmds::{Opts, Res, short_id};
-use crate::transcript::redact_secrets;
+use crate::transcript::{json_text, redact_secrets, say};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::path::Path;
@@ -128,12 +128,12 @@ pub fn hooks(o: &Opts, session: Option<&str>) -> Res {
         let list: Vec<Value> = runs.iter().map(|r| json!({"session": r.session, "source": if r.agent.is_some() { "agent" } else { "session" },
             "agent": r.agent, "ts": r.ts, "hook": r.hook, "status": r.status, "duration_ms": r.ms, "command": redact_secrets(&r.command),
             "message": redact_secrets(&r.message), "output": redact_secrets(&r.output)})).collect();
-        println!("{}", json!({"session": id, "grep": o.grep, "hooks": list}));
+        println!("{}", json_text(&json!({"session": id, "grep": o.grep, "hooks": list})));
         return Ok(());
     }
     let agents = runs.iter().filter(|r| r.agent.is_some()).count();
     let not_ok = runs.iter().filter(|r| !matches!(r.status.as_str(), "ok" | "context" | "message")).count();
-    println!("# hooks {}{}: {} hook run(s), {agents} by subagents, {not_ok} not ok (exit, blocked, timed out, cancelled)",
+    say!("# hooks {}{}: {} hook run(s), {agents} by subagents, {not_ok} not ok (exit, blocked, timed out, cancelled)",
         short_id(&id), o.grep.as_deref().map(|g| format!(" matching {g:?}")).unwrap_or_default(), runs.len());
     for r in &runs {
         let source = r.agent.as_deref().map_or("session".to_string(), |a| format!("agent {a}"));
@@ -141,13 +141,13 @@ pub fn hooks(o: &Opts, session: Option<&str>) -> Res {
         let first = redact_secrets(r.command.lines().next().unwrap_or(""));
         let cmd = if first.is_empty() { "-".to_string() }
             else if first.chars().count() > 160 || r.command.contains('\n') { format!("{}…", first.chars().take(160).collect::<String>()) } else { first };
-        println!("{}  {}  {source}  {}  {}  {}  {cmd}", when(&r.ts), short_id(&r.session), r.hook, r.status, duration(r.ms));
-        for l in redact_secrets(&r.message).lines() { println!("  ! {l}") }
+        say!("{}  {}  {source}  {}  {}  {}  {cmd}", when(&r.ts), short_id(&r.session), r.hook, r.status, duration(r.ms));
+        for l in redact_secrets(&r.message).lines() { say!("  ! {l}") }
         if let Some(n) = o.head {
             let output = redact_secrets(&r.output);
             let lines: Vec<&str> = output.lines().collect();
-            for l in &lines[..n.min(lines.len())] { println!("  > {l}") }
-            if n < lines.len() { println!("  … {} more lines", lines.len() - n) }
+            for l in &lines[..n.min(lines.len())] { say!("  > {l}") }
+            if n < lines.len() { say!("  … {} more lines", lines.len() - n) }
         }
     }
     Ok(())

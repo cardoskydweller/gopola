@@ -59,6 +59,7 @@ fn gopola(w: &World, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
+        .env("GOPOLA_CLAUDE", "/usr/bin/false") // a test that reaches `summarize` must never start the real claude
         .current_dir(&w.repo).args(args).output().unwrap();
     (out.status.success(), String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
 }
@@ -90,6 +91,7 @@ fn world_command(w: &World, ollama: &str, model: &str) -> Command {
     cmd.env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
         .env("GOPOLA_OLLAMA", ollama).env("GOPOLA_EMBED_MODEL", model)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
+        .env("GOPOLA_CLAUDE", "/usr/bin/false") // as in `gopola`: a stand-in replaces it with `.env` after this
         .current_dir(&w.repo);
     cmd
 }
@@ -169,7 +171,7 @@ fn index_recent_search_show_and_incremental_reindex() {
     assert!(out.contains("     files: lib.rs"), "{out}");
     let (_, out, _) = gopola(&w, &["show", "0123", "--turn", "2", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["turns"][0]["reply"], "Retry added with backoff.\nTests pass.");
+    assert_eq!(v["turns"][0]["reply"], "Reading the uploader first.\n\nRetry added with backoff.\nTests pass.");
     assert_eq!(v["turns"][0]["files"][0], file);
 
     // Append to the open turn and add a new one; the last turn must be rewritten, not duplicated.
@@ -191,7 +193,7 @@ fn index_recent_search_show_and_incremental_reindex() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let turns = v["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 4, "{out}");
-    assert_eq!(turns[2]["reply"], "Four tests now.");
+    assert_eq!(turns[2]["reply"], "Three tests cover the retry path.\n\nFour tests now.");
     let (_, out, _) = gopola(&w, &["search", "tests", "--kind", "reply", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 2, "turn 3 indexed once: {out}");
@@ -243,7 +245,7 @@ fn summarize_calls_the_model_once_with_a_digest_and_search_falls_back_to_any_ter
     let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert_eq!(v["summary"], "asked: tighten the uploader retry\ndone: 21 steps\nnext: nothing");
     let args = fs::read_to_string(&log).unwrap();
-    assert!(args.contains("--bare") && args.contains("--tools\n\n") && args.contains("claude-sonnet-5"), "{args}");
+    assert!(args.contains("--safe-mode") && !args.contains("--bare") && args.contains("--tools\n\n") && args.contains("claude-sonnet-5"), "{args}");
     assert!(args.contains("1> step 0: tighten the uploader retry") && args.contains("21< Step 20 done."), "digest missing turns: {args}");
     assert!(args.len() < 16_000, "digest not capped: {}", args.len());
 
@@ -258,6 +260,57 @@ fn summarize_calls_the_model_once_with_a_digest_and_search_falls_back_to_any_ter
     let (_, out, _) = gopola(&w, &["recent"]);
     assert!(out.contains("  done: 21 steps"), "summary lost on --full: {out}");
 
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The stand-in answers the way `claude -p` does without a login: on stdout, exit 1. The hook still exits 0, the
+/// failure is a row that `doctor` shows, and a later success clears the line.
+#[test]
+fn a_failed_auto_summary_is_a_row_that_doctor_shows() {
+    let w = setup();
+    let id = "abcd1234-0000-4000-8000-000000000009";
+    let turns: Vec<(String, String)> = (0..21).map(|i| (format!("step {i}"), format!("Step {i} done."))).collect();
+    let pairs: Vec<(&str, &str)> = turns.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
+    write_session(&w, id, "2026-09-03T10:00:00.000Z", &pairs);
+    let fake = w.base.join("fake-claude.sh");
+    let set_fake = |body: &str| {
+        fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+        Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    };
+    set_fake("echo 'Not logged in · Please run /login'\nexit 1");
+    let run = |args: &[&str], input: &str| {
+        use std::io::Write;
+        let mut child = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(args)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let failed = || -> Vec<String> {
+        let c = rusqlite_open(&w.db);
+        let mut st = c.prepare("select arg from usage where cmd = 'summarize-failed'").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+    };
+    // No session id, or a stop-hook continuation: silent, and no row.
+    assert!(run(&["summarize", "--auto"], "{}").status.success());
+    assert!(run(&["summarize", "--auto"], &format!(r#"{{"session_id":"{id}","stop_hook_active":true}}"#)).status.success());
+    assert!(failed().is_empty());
+    let input = format!(r#"{{"session_id":"{id}","stop_hook_active":false}}"#);
+    let out = run(&["summarize", "--auto", "--final"], &input);
+    assert!(out.status.success() && out.stdout.is_empty(), "{:?}", out);
+    let rows = failed();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].starts_with(&format!("{id}: ")) && rows[0].contains("Not logged in · Please run /login"), "{rows:?}");
+    let (_, out, _) = gopola(&w, &["doctor"]);
+    assert!(out.contains("fix   summarize --auto failed 1 time(s) since its last summary; the last, ") && out.contains("Not logged in"), "{out}");
+    // By hand the same failure is an error with the reason.
+    let out = run(&["summarize", "abcd1234"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("failed (exit status: 1): Not logged in · Please run /login"), "{:?}", out);
+    // A later success: the summary is stored and doctor's line is ok again.
+    set_fake("printf 'asked: a\\ndone: b\\nnext: c\\n'");
+    assert!(run(&["summarize", "--auto", "--final"], &input).status.success());
+    let (_, out, _) = gopola(&w, &["doctor"]);
+    assert!(out.contains("ok    summarize --auto: no failed run since its last summary"), "{out}");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -666,6 +719,87 @@ fn commands_are_searchable_show_grep_filters_and_an_old_database_backfills() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+/// A turn that says something, works, and says more keeps every text block; the closing line is the last one.
+#[test]
+fn a_turn_keeps_every_text_block_and_the_closing_line_is_the_last() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let id = "7e470000-0000-4000-8000-000000000001";
+    let two_blocks = serde_json::json!({"type": "assistant", "timestamp": "2026-09-05T10:00:40.000Z", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": "Block A."}, {"type": "text", "text": "Block B."}]}}).to_string();
+    fs::write(transcript_dir(&w).join(format!("{id}.jsonl")), [
+        prompt("2026-09-05T10:00:00.000Z", "check the claim", &cwd),
+        reply("2026-09-05T10:00:10.000Z", "I was wrong on both counts.", None),
+        reply_running("2026-09-05T10:00:20.000Z", "Running the check.", &[("Bash", serde_json::json!({"command": "ls"}))]),
+        reply("2026-09-05T10:00:30.000Z", "Fixed it.", None),
+        prompt("2026-09-05T10:01:00.000Z", "and this one", &cwd),
+        reply("2026-09-05T10:01:05.000Z", "Looking first.", None),
+        two_blocks,
+        prompt("2026-09-05T10:02:00.000Z", "run it quietly", &cwd),
+        reply_running("2026-09-05T10:02:10.000Z", "", &[("Bash", serde_json::json!({"command": "true"}))]),
+    ].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+
+    let (_, out, _) = gopola(&w, &["show", "7e47", "--turn", "1"]);
+    assert!(out.contains("I was wrong on both counts.\n\nRunning the check.\n\nFixed it.\n"), "{out}");
+    let (_, out, _) = gopola(&w, &["show", "7e47", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["turns"][1]["reply"], "Looking first.\n\nBlock A.\n\nBlock B.", "two blocks of one record, after an earlier record");
+    assert_eq!(v["turns"][2]["reply"], serde_json::Value::Null, "a turn with no text has none");
+    let (_, out, _) = gopola(&w, &["search", "wrong on both counts"]);
+    assert!(out.contains("reply") && out.contains("7e470000:1"), "an earlier block is searchable: {out}");
+    let (_, out, _) = gopola(&w, &["timeline", "7e47:1", "--after", "0"]);
+    assert!(out.contains("      < Fixed it.") && !out.contains("< I was wrong"), "{out}");
+    let (_, out, _) = gopola(&w, &["show", "7e47"]);
+    assert!(out.contains("     < Fixed it.") && !out.contains("< I was wrong"), "show's listing: {out}");
+    let (_, out, _) = gopola(&w, &["recent"]);
+    // The last turn with text is turn 2; its last record's text is "Block A.\n\nBlock B.", whose first line is shown.
+    assert!(out.contains("  < Block A.") && !out.contains("  < Looking first.") && !out.contains("  < I was wrong"), "{out}");
+    // The digest that summarize sends shows the closing line.
+    let fake = w.base.join("fake-claude.sh");
+    let log = w.base.join("fake-claude.log");
+    fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", log.display())).unwrap();
+    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "7e47"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let args = fs::read_to_string(&log).unwrap();
+    assert!(args.contains("1< Fixed it.") && !args.contains("1< I was wrong"), "{args}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A database from before every text block was kept is read again once, and keeps its summary.
+#[test]
+fn an_old_database_is_read_again_once_for_every_text_block() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    fs::write(transcript_dir(&w).join("7e470000-0000-4000-8000-000000000002.jsonl"), [
+        prompt("2026-09-05T11:00:00.000Z", "check the claim", &cwd),
+        reply("2026-09-05T11:00:10.000Z", "I was wrong on both counts.", None),
+        reply("2026-09-05T11:00:30.000Z", "Fixed it.", None),
+    ].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    {
+        // Schema 10's shape: no last_text column (dropped only where it exists, so on the old code the test fails on
+        // the re-read below, not here), the last block only, and a summary that cost a model call.
+        let c = rusqlite_open(&w.db);
+        let has: bool = c.query_row("select count(*) from pragma_table_info('turns') where name = 'last_text'", [], |r| r.get(0)).unwrap();
+        if has { c.execute_batch("alter table turns drop column last_text;").unwrap(); }
+        c.execute_batch("update turns set reply = 'Fixed it.'; update sessions set summary = 'kept summary';").unwrap();
+    }
+    let (_, out, _) = gopola(&w, &["index", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["files_indexed"], 1, "the upgrade re-reads the transcript once: {out}");
+    let (_, out, _) = gopola(&w, &["show", "7e47", "--turn", "1"]);
+    assert!(out.contains("I was wrong on both counts.\n\nFixed it."), "{out}");
+    let c = rusqlite_open(&w.db);
+    let (summary, turns): (String, i64) = c.query_row("select summary, (select count(*) from turns) from sessions", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((summary.as_str(), turns), ("kept summary", 1));
+    let (_, out, _) = gopola(&w, &["index", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["files_indexed"], 0, "and only once: {out}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
 /// One transcript file, one prompt and one reply per turn, written with the existing `prompt`/`reply`
 /// helpers. The file stem is the session id gopola indexes.
 fn write_session(w: &World, id: &str, ts: &str, turns: &[(&str, &str)]) {
@@ -761,6 +895,58 @@ fn embed_and_search_ignore_proxy_variables() {
     let (code, out, err) = gopola_via_proxy(&w, &fake.url, MODEL, NO_OLLAMA, &["search", "running", "on", "my", "laptop", "-n", "1"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("aaaaaaaa:1"), "only meaning finds this turn: {out}");
+}
+
+/// `0.0.0.0` is not loopback by the rule, and a connection to it on this Mac reaches the local port 9, where nothing
+/// listens: an allowed request fails at once as "not reachable", and nothing leaves the Mac.
+#[test]
+fn a_gopola_ollama_off_this_mac_needs_the_opt_in_and_https() {
+    let w = setup();
+    write_session(&w, "0e110000-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("tighten the uploader", "Done.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let run = |base: &str, remote: Option<&str>, args: &[&str]| {
+        let mut cmd = world_command(&w, base, MODEL);
+        if let Some(v) = remote { cmd.env("GOPOLA_OLLAMA_REMOTE", v); } else { cmd.env_remove("GOPOLA_OLLAMA_REMOTE"); }
+        gopola_run(cmd.args(args))
+    };
+    for (base, remote) in [("https://0.0.0.0:9", None), ("https://0.0.0.0:9", Some("true")), ("http://0.0.0.0:9", Some("1"))] {
+        let (code, _, err) = run(base, remote, &["embed"]);
+        assert_eq!(code, 1, "{base} {remote:?}: {err}");
+        assert!(err.contains("is not this Mac") && err.contains("GOPOLA_OLLAMA_REMOTE=1"), "{base} {remote:?}: {err}");
+    }
+    let (code, _, err) = run("https://0.0.0.0:9", Some("1"), &["embed"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("not reachable") && !err.contains("is not this Mac"), "opted in and https: the request is made: {err}");
+    let (_, out, _) = run("https://0.0.0.0:9", Some("1"), &["doctor"]);
+    assert!(out.contains("GOPOLA_OLLAMA is off this Mac: session text goes to 0.0.0.0 over https"), "{out}");
+    let (_, out, _) = run("http://localhost:9", None, &["doctor"]);
+    assert!(!out.contains("is off this Mac"), "{out}");
+    // Meaning search asks Ollama only when some turn has a vector (`rank_turns`): give the turn one.
+    rusqlite_open(&w.db).execute("insert into vectors (session_id, n, model, hash, vec) values ('0e110000-0000-4000-8000-000000000001', 1, ?1, 'h', x'0000803f')",
+        [MODEL]).unwrap();
+    let (code, out, err) = run("http://localhost@0.0.0.0:9", Some("1"), &["search", "uploader"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("# meaning search off: GOPOLA_OLLAMA (") && out.contains("uploader"), "words still answer: {out}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A credential in GOPOLA_OLLAMA (`https://user:token@host`) must not reach the terminal, a log or a transcript:
+/// not in a refusal, not in "not reachable", not in doctor's lines.
+#[test]
+fn a_credential_in_gopola_ollama_is_never_printed() {
+    let w = setup();
+    write_session(&w, "0e110000-0000-4000-8000-000000000002", "2026-09-03T10:00:00.000Z", &[("tighten the uploader", "Done.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    // 127.0.0.1:9 is this Mac and unreachable; 0.0.0.0:9 is refused before any request.
+    for base in ["http://user:secret@127.0.0.1:9", "http://user:secret@0.0.0.0:9"] {
+        for args in [&["embed"][..], &["doctor"][..]] {
+            let (code, out, err) = gopola_run(world_command(&w, base, MODEL).env_remove("GOPOLA_OLLAMA_REMOTE").args(args));
+            assert!(!out.contains("secret") && !err.contains("secret"), "{base} {args:?} (exit {code}): {out}{err}");
+        }
+    }
+    let (_, out, _) = gopola_run(world_command(&w, "http://user:secret@127.0.0.1:9", MODEL).env_remove("GOPOLA_OLLAMA_REMOTE").arg("doctor"));
+    assert!(out.contains("http://***@127.0.0.1:9"), "the address is still named, without its userinfo: {out}");
+    fs::remove_dir_all(&w.base).unwrap();
 }
 
 #[test]
@@ -898,6 +1084,8 @@ fn every_embed_error_is_produced_by_a_fixture_or_a_rude_mode() {
     type Case<'a> = (&'a str, &'a str, String, bool, i32, &'a [&'a str]);
     let cases: Vec<Case> = vec![
         ("Unreachable", "nothing listening", NO_OLLAMA.to_string(), false, 1, &["ollama not reachable at http://127.0.0.1:9"]),
+        ("NotAllowed", "an http:// address off this Mac, which no opt-in allows", "http://0.0.0.0:9".to_string(), false, 1,
+            &["GOPOLA_OLLAMA (http://0.0.0.0:9) is not this Mac", "GOPOLA_OLLAMA_REMOTE=1"]),
         ("ModelMissing", "model-missing.json", FakeOllama::start(8, "some-other-model").url, false, 1,
             &["model embeddinggemma-2:270m is not pulled (ollama pull embeddinggemma-2:270m)"]),
         ("Bad", "Rude::Status500", FakeOllama::start_rude(8, MODEL, Rude::Status500).url, false, 1,
@@ -908,6 +1096,8 @@ fn every_embed_error_is_produced_by_a_fixture_or_a_rude_mode() {
             &["ollama answered unexpectedly", "Peer disconnected"]),
         ("Unreachable", "nothing listening (friction)", NO_OLLAMA.to_string(), true, 1,
             &["ollama not reachable at http://127.0.0.1:9", "friction-failed"]),
+        ("NotAllowed", "an http:// address off this Mac (friction)", "http://0.0.0.0:9".to_string(), true, 1,
+            &["is not this Mac", "friction-failed"]),
         ("ModelMissing", "systemone-model-missing.json, Rude::NoDecisionModel", FakeOllama::start_rude(8, MODEL, Rude::NoDecisionModel).url, true, 1,
             &["ollama pull d3:4b-nvfp4", "friction-failed"]),
         ("Bad", "Rude::Status500 on /v1/systemone", FakeOllama::start_rude(8, MODEL, Rude::Status500).url, true, 1,
@@ -942,6 +1132,74 @@ fn every_embed_error_is_produced_by_a_fixture_or_a_rude_mode() {
         for s in says.iter() {
             assert!(text.contains(s), "{variant} via {how}: {text}");
         }
+    }
+}
+
+/// A print of a JSON document, a bare variable or a variable's `to_string()`, through `print!`, `println!`, `eprintln!`,
+/// `write!` or `writeln!`, with arguments over any number of lines.
+fn raw_print_scan() -> regex::Regex {
+    regex::Regex::new(concat!(
+        r#"(?:e?print(?:ln)?|write(?:ln)?)!\(\s*(?:[a-z_&.]+,\s*)?"#,
+        r#"(?:"\{\}",\s*(?:(?:serde_json::)?json!|[a-z_.]+(?:\.to_string\(\))?\s*\))|"\{[a-z_]+\}"\s*\))"#)).unwrap()
+}
+
+/// A JSON document goes out through `json_text` and stored text through `printable`; a raw JSON print or a print of a
+/// bare variable would bring the hidden characters back into the output. Each file is scanned as one text, so a print
+/// whose arguments run over several lines is seen too; `print!`, `eprintln!` and `writeln!` count as prints.
+#[test]
+fn no_print_in_src_writes_json_or_a_bare_variable_raw() {
+    let raw = raw_print_scan();
+    let mut found = Vec::new();
+    for entry in fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "rs") {
+            let text = fs::read_to_string(&path).unwrap();
+            for m in raw.find_iter(&text) {
+                let line = text[..m.start()].matches('\n').count() + 1;
+                found.push(format!("{}:{line}: {}", path.display(), m.as_str().split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
+        }
+    }
+    assert!(found.is_empty(), "print through json_text or printable instead:\n{}", found.join("\n"));
+}
+
+/// The hooks' JSON answers are read by a harness that prints or feeds them on: every hidden character is an escape.
+#[test]
+fn the_hook_answers_write_hidden_characters_as_escapes() {
+    use std::io::Write;
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let lib = w.repo.join("src/lib.rs").to_string_lossy().to_string();
+    fs::write(transcript_dir(&w).join("aaaa0001-0000-4000-8000-000000000001.jsonl"), [
+        prompt("2026-09-01T10:00:02.000Z", "wire it \u{1b}[2J\u{202e}x\u{e0041}", &cwd),
+        reply("2026-09-01T10:00:09.000Z", "Wired.", Some(&lib)),
+    ].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let mut child = world_command(&w, NO_OLLAMA, MODEL).args(["file", "--hook"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let input = serde_json::json!({"session_id": "other", "tool_name": "Read", "tool_input": {"file_path": lib}});
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let file_hook = String::from_utf8_lossy(&out.stdout).into_owned();
+    let copilot = copilot_hook(&w, &w.db, "copilot --resume").1;
+    let codex = codex_hook(&w, &w.db, "codex", &codex_start(&w, "startup")).1;
+    for (hook, answer) in [("file --hook", &file_hook), ("copilot-hook", &copilot), ("codex-hook", &codex)] {
+        assert!(answer.contains("wire it") && !answer.contains(HIDDEN), "{hook}: {answer:?}");
+        assert!(answer.contains("u{1b}") || answer.contains("u001b"), "{hook}: {answer:?}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The scan above finds what it is written to find: each form that a print can take.
+#[test]
+fn the_raw_print_scan_sees_each_form_of_print() {
+    let raw = raw_print_scan();
+    for hit in [r#"println!("{}", json!({"a": 1}))"#, "print!(\"{}\", text)", r#"eprintln!("{}", v.to_string())"#, r#"writeln!(out, "{}", json!(x))"#,
+        r#"println!("{text}")"#, "println!(\n    \"{}\",\n    serde_json::json!({\"a\": 1}),\n)", "println!(\n    \"{}\", text\n)"] {
+        assert!(raw.is_match(hit), "{hit}");
+    }
+    for clean in [r#"println!("{}", json_text(&v))"#, r#"println!("{}", printable(&x))"#, r#"eprintln!("gopola: {e}")"#, r#"println!("{n} turns")"#] {
+        assert!(!raw.is_match(clean), "{clean}");
     }
 }
 
@@ -1367,6 +1625,27 @@ fn handback_reads_the_result_of_a_task_notification_and_ignores_a_later_pointer(
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+/// The harness sends this while an agent waits on its own background work; the report comes later, or not yet.
+#[test]
+fn handback_skips_the_notice_that_the_agent_has_not_reported_yet() {
+    let w = setup();
+    let note = |ts: &str, result: &str| serde_json::json!({"type":"user","timestamp":ts,"turnOrigin":"task_notification","message":{"role":"user","content":
+        format!("<task-notification>\n<task-id>a6notyet01</task-id>\n<status>completed</status>\n<result>{result}</result>\n</task-notification>")}});
+    const NOT_YET: &str = "This agent has not reported yet: it is waiting on its own background work and will deliver its report through SubagentHandback.";
+    handback_world(&w, &["a6notyet01"], &[note("2026-11-16T17:21:57.000Z", NOT_YET)]);
+    let (code, out, err) = handback(&w, "a6notyet");
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    handback_world(&w, &["a6notyet01"], &[
+        note("2026-11-16T17:21:57.000Z", NOT_YET),
+        serde_json::json!({"type":"user","timestamp":"2026-11-16T17:40:00.000Z","message":{"role":"user",
+            "content":format!("Another Claude session sent a message:\n{}", peer_frame("a6notyet01", "DONE\nthe report"))}}),
+        note("2026-11-16T17:45:00.000Z", NOT_YET),
+    ]);
+    let (code, out, err) = handback(&w, "a6notyet");
+    assert_eq!((code, out.as_str()), (0, "DONE\nthe report\n"), "a later notice does not replace the report: {err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
 #[test]
 fn handback_reads_the_result_of_a_foreground_agent_call() {
     let w = setup();
@@ -1399,6 +1678,7 @@ fn dispatches_lists_each_agent_and_message_with_its_agent_and_whether_a_hand_bac
         result("2026-11-05T06:02:01.000Z", "u2", &format!("Async agent launched successfully.\nagentId: {a2} (internal ID)"), serde_json::Value::Null),
         call("2026-11-05T06:03:00.000Z", "u3", "Agent", json!({"description":"Build z","prompt":"Brief three."})),
         result("2026-11-05T06:03:01.000Z", "u3", "denied", json!("Permission for this action was denied by the auto mode classifier.")),
+        user("2026-11-05T06:05:00.000Z", format!("<task-notification>\n<task-id>{a1}</task-id>\n<status>completed</status>\n<result>This agent has not reported yet: it is waiting on its own background work.</result>\n</task-notification>")),
         user("2026-11-05T06:10:00.000Z", format!("Another Claude session sent a message:\n{}", peer_frame(a1, "DONE\nbuilt x"))),
         user("2026-11-05T06:11:00.000Z", format!("<task-notification>\n<task-id>{a2}</task-id>\n<status>killed</status>\n<result>I'll start by reading.</result>\n</task-notification>")),
         call("2026-11-05T06:20:00.000Z", "u4", "SendMessage", json!({"to":a2,"recipient":a2,"recipient_kind":"agent","type":"message","message":"Fix round 1: carry on.\nMore.","content":"Fix round 1: carry on.…"})),
@@ -1441,6 +1721,91 @@ fn handback_exits_1_while_the_agent_has_returned_nothing() {
 }
 
 #[test]
+fn a_session_prefix_is_text_not_a_like_pattern() {
+    let w = setup();
+    write_session(&w, "abcd1234-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("one", "r")]);
+    // An id with a backslash: the prefix `a\_` must not reach it if the doubling of `\` is lost.
+    write_session(&w, "a\\xbcd234-0000-4000-8000-000000000002", "2026-09-03T11:00:00.000Z", &[("two", "r")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    for p in ["_bcd", "%", "ab%", "a\\_"] {
+        let (ok, _, err) = gopola(&w, &["show", p]);
+        assert!(!ok && err.contains(&format!("no session starting with '{p}'")), "show {p}: {err}");
+        // A stand-in that is not Claude: a regression must never start the real CLI.
+        let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", "/usr/bin/false").args(["summarize", p]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(&format!("no session starting with '{p}'")), "summarize {p}: {err}");
+        let (ok, _, err) = gopola(&w, &["timeline", &format!("{p}:1")]);
+        assert!(!ok && err.contains(&format!("no session starting with '{p}'")), "timeline {p}: {err}");
+    }
+    assert!(gopola(&w, &["show", "ABCD"]).0, "an upper-case prefix still resolves");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A transcript's file name is its session id, and a re-indexed session's search rows go by that id: a name that
+/// holds `%` or `_` takes no other session's rows with it.
+#[test]
+fn indexing_a_wildcard_named_transcript_keeps_other_sessions_search_rows() {
+    let w = setup();
+    write_session(&w, "abcd1234-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("wire the uploader", "Wired the uploader.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    for stem in ["%", "_bcd1234-0000-4000-8000-000000000001"] {
+        write_session(&w, stem, "2026-09-04T10:00:00.000Z", &[("other words", "r")]);
+        assert!(gopola(&w, &["index", "--quiet"]).0);
+        for kind in ["prompt", "reply"] {
+            let (ok, out, err) = gopola(&w, &["search", "uploader", "--kind", kind]);
+            assert!(ok && out.contains("abcd1234"), "{kind} row after indexing {stem}: {out} {err}");
+        }
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A session id is a file name and may hold `:`: reading `abc` again leaves the rows of the session `abc:x` alone.
+#[test]
+fn indexing_a_session_keeps_the_search_rows_of_a_session_whose_id_it_prefixes() {
+    let w = setup();
+    let id = "abcd1234-0000-4000-8000-000000000001";
+    write_session(&w, &format!("{id}:x"), "2026-09-04T10:00:00.000Z", &[("other words", "r")]);
+    write_session(&w, id, "2026-09-03T10:00:00.000Z", &[("wire the uploader", "Wired the uploader.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    write_session(&w, id, "2026-09-03T10:00:00.000Z", &[("wire the uploader", "Wired the uploader."), ("then the tests", "Done.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    // A search that finds nothing prints the word too, so look for the bracketed hit.
+    for (term, kind) in [("other", "prompt"), ("uploader", "reply"), ("tests", "prompt")] {
+        let (ok, out, err) = gopola(&w, &["search", term, "--kind", kind]);
+        assert!(ok && out.contains(&format!("[{term}]")), "{kind} row for {term}: {out} {err}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A transcript names its session by its file and writes its own times: neither is trusted to be ASCII.
+#[test]
+fn a_multibyte_id_or_time_prints_without_a_panic() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let lib = w.repo.join("src/lib.rs").to_string_lossy().to_string();
+    fs::write(transcript_dir(&w).join("aéééé-0000-4000-8000-000000000001.jsonl"), [
+        prompt("2026-11-0é-01T10:00:00.000Z", "wire the uploader", &cwd),
+        reply("2026-11-0é-01T10:00:10.000Z", "Wired.", Some(&lib)),
+    ].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    for args in [&["recent", "--since", "2026"][..], &["search", "uploader"], &["file", lib.as_str()]] {
+        let (ok, out, err) = gopola(&w, args);
+        assert!(ok && !err.contains("panicked"), "{args:?}: {err}");
+        assert!(out.contains("aéééé-00") || out.contains("2026-11-0é"), "{args:?}: {out}");
+    }
+    // `file --hook` cuts the time in its own line (src/insight.rs:140).
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+        .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).current_dir(&w.repo)
+        .args(["file", "--hook"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(format!(r#"{{"session_id":"other","tool_name":"Read","tool_input":{{"file_path":"{lib}"}}}}"#).as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("2026-11-0é"), "{out:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
 fn handback_exits_2_for_a_prefix_that_matches_two_agents_or_none_given() {
     let w = setup();
     handback_world(&w, &["a6twin0001", "a6twin0002"], &[]);
@@ -1449,6 +1814,52 @@ fn handback_exits_2_for_a_prefix_that_matches_two_agents_or_none_given() {
     assert!(err.contains("a6twin0001") && err.contains("a6twin0002"), "{err}");
     let (code, _, _) = gopola_with(&w, NO_OLLAMA, MODEL, &["handback"]);
     assert_eq!(code, 2);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn help_and_version_are_words_after_the_command() {
+    let w = setup();
+    let (ok, out, err) = gopola(&w, &["search", "what", "version", "did", "we", "ship"]);
+    assert!(ok && out.starts_with("no matches for 'what version did we ship'"), "{out}{err}");
+    let (_, out, _) = gopola(&w, &["search", "help", "me"]);
+    assert!(out.starts_with("no matches for 'help me'"), "{out}");
+    let (ok, out, _) = gopola(&w, &["version"]);
+    assert!(ok && out.starts_with("gopola "), "{out}");
+    let (ok, out, _) = gopola(&w, &["help"]);
+    assert!(ok && out.contains("gopola index [--full]"), "{out}");
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["search", "what", "about", "--label", "x"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("search does not take --label"), "{err}");
+    let (ok, out, _) = gopola(&w, &["search", "--", "what", "about", "--label", "x"]);
+    assert!(ok && out.starts_with("no matches for 'what about --label x'"), "{out}");
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "what", "about", "--label", "x"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("ask does not take --label"), "{err}");
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["search", "--setup", "foo"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("search does not take --setup"), "{err}");
+    for (words, flag) in [(&["ask", "how", "did", "--full", "mode", "work"][..], "ask does not take --full"),
+        (&["search", "foo", "--grep", "bar"][..], "search does not take --grep")] {
+        let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, words);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains(flag), "{err}");
+    }
+    let (code, out, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["search", "foo", "--", "--grep", "bar"]);
+    assert!(code == 0 && out.starts_with("no matches for 'foo --grep bar'"), "{out}{err}");
+    let (code, out, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["search", "-p", "all", "--project", "all", "--since", "2000",
+        "--until", "9999", "--kind", "turn", "--order", "date", "-n", "5", "--limit", "5", "--words", "--meaning", "--json", "foo"]);
+    assert_eq!(code, 0, "{out}{err}");
+    // ask's own flags pass the parser; it then stops at the missing model file (exit 1), never at the parser (exit 2).
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "-p", "all", "--project", "all", "--since", "2000",
+        "--until", "9999", "--json", "foo"]);
+    assert_ne!(code, 2, "{err}");
+    // --setup is ask's own flag: with a question it meets ask's own "not both" rule, not the parser's refusal.
+    if cfg!(target_os = "macos") {
+        let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "--setup", "foo"]);
+        assert_eq!(code, 2, "{err}");
+        assert!(err.contains("not both"), "{err}");
+    }
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -2549,7 +2960,7 @@ fn codex_partial_last_line_completes_next_pass() {
     assert_eq!(show_json(&w, CX)["turns"][1]["reply"], "Adding the line to NOTES.md.");
     fs::write(&f, &full).unwrap();
     assert!(gopola(&w, &["index"]).0);
-    assert_eq!(show_json(&w, CX)["turns"][1]["reply"], "NOTES.md now ends with: check passed.");
+    assert_eq!(show_json(&w, CX)["turns"][1]["reply"], "Adding the line to NOTES.md.\n\nNOTES.md now ends with: check passed.");
     let replies: i64 = rusqlite_open(&w.db)
         .query_row("select count(*) from fts where kind = 'reply' and ref = ?1", [format!("{CX}:00000002")], |r| r.get(0)).unwrap();
     assert_eq!(replies, 1, "the turn's reply is stored once");
@@ -3170,7 +3581,8 @@ fn copilot_weight_reports_only_known_zshguard_rules() {
         "modifier", "equals", "nomatch", "for-scalar", "tied-var", "bfs-time", "pipestatus",
         "list-arg", "split-arg", "adb-stdin", "pipe-filter", "bg-filter", "pgrep-wait",
         "clean-guard", "inplace", "inplace-redirect", "alt-arg", "tools-filter", "switch-track",
-        "gh-auth-switch", "gh-wrong-account", "git-grep-escape",
+        "gh-auth-switch", "gh-wrong-account", "git-grep-escape", "env-dump", "pipe-exit", "destructive",
+        "log-builtin", "tilde-equals", "seat-opt-out",
     ];
     let rules = known.iter().copied().chain(["future-rule", "Invalid_rule"]);
     let lines = rules.enumerate().map(|(i, rule)| format!("{}. [{rule}] refused\n", i + 1)).collect::<String>();
@@ -4090,6 +4502,331 @@ fn context_shows_what_a_copilot_session_was_told() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+/// Stored text with a terminal escape, a bidi override, a zero-width space and a variation selector.
+const H: &str = "x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y";
+
+fn assert_inert(w: &World, args: &[&str]) {
+    let (ok, out, err) = gopola(w, args);
+    assert!(ok, "{args:?}: {err}");
+    assert!(!out.contains(HIDDEN), "{args:?}: {out:?}");
+    assert!(out.contains(r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y"), "{args:?}: {out:?}");
+}
+
+#[test]
+fn timeline_file_and_digest_print_inert() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    // The edited file's name holds H; `reply` writes it into JSON as given, so it goes in escaped.
+    let lib = w.repo.join(format!("src/{H}.rs")).to_string_lossy().to_string();
+    let lib_json = serde_json::to_string(&lib).unwrap();
+    let id = "71de0000-0000-4000-8000-000000000001";
+    fs::write(transcript_dir(&w).join(format!("{id}.jsonl")), [
+        prompt("2026-09-03T10:00:00.000Z", &format!("wire {H}"), &cwd),
+        reply("2026-09-03T10:00:10.000Z", &format!("Wired {H}"), Some(&lib_json[1..lib_json.len() - 1])),
+    ].join("\n") + "\n").unwrap();
+    commit_at(&w.repo, &format!("lib: wire {H}"), "2026-09-03T10:00:05+00:00");
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let turn = format!("{id}:1");
+    let nothing = format!("qqzv{H}");
+    for args in [&["timeline", id][..], &["timeline", turn.as_str()], &["timeline", H, "--query"], &["timeline", nothing.as_str(), "--query"],
+                 &["file", lib.as_str()], &["file", nothing.as_str()], &["digest", "--since", "2026-09-01", "--until", "2026-09-30"]] {
+        assert_inert(&w, args);
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn dispatches_hooks_and_handback_print_inert() {
+    use serde_json::json;
+    let w = setup();
+    let sid = "d15c0000-0000-4000-8000-000000000001";
+    let agent = "a7inert001";
+    handback_session(&w, sid, &[agent], &[
+        json!({"type":"user","timestamp":"2026-11-05T06:00:00.000Z","message":{"role":"user","content":"start"},"cwd":w.repo.to_string_lossy()}),
+        json!({"type":"assistant","timestamp":"2026-11-05T06:01:00.000Z","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"u1","name":"Agent","input":{"description":format!("Build {H}"),"prompt":format!("Brief {H}"),"run_in_background":true}}]}}),
+        json!({"type":"user","timestamp":"2026-11-05T06:01:01.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1",
+            "content":[{"type":"text","text":"Async agent launched"}]}]},"toolUseResult":{"status":"async_launched","agentId":agent}}),
+        json!({"type":"attachment","timestamp":"2026-11-05T06:02:00.000Z","attachment":{"type":"hook_non_blocking_error","hookName":"Stop",
+            "hookEvent":"Stop","stderr":H,"stdout":H,"exitCode":1,"command":format!("check {H}"),"durationMs":3}}),
+        json!({"type":"assistant","timestamp":"2026-11-05T06:03:00.000Z","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"u2","name":"SendMessage","input":{"to":H,"recipient":H,"recipient_kind":"name","summary":"Ask","type":"message","message":"Which?","content":"Which?"}}]}}),
+        json!({"type":"user","timestamp":"2026-11-05T06:10:00.000Z","message":{"role":"user",
+            "content":format!("Another Claude session sent a message:\n{}", peer_frame(agent, &format!("DONE\n{H}")))}}),
+    ]);
+    assert!(gopola(&w, &["index"]).0);
+    for args in [&["dispatches", "d15c"][..], &["hooks", "d15c", "--head", "3"], &["handback", agent],
+                 &["handback", agent, "--since", "2026-11-05T06:00:00Z"]] {
+        assert_inert(&w, args);
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn context_prints_inert() {
+    let w = setup();
+    let d = copilot_dir(&w, CP, "typed-1.0.107.jsonl");
+    let f = d.join("events.jsonl");
+    let mut text = fs::read_to_string(&f).unwrap();
+    text.push_str(&(serde_json::json!({"type":"instruction.update","data":{"name":H,"authority":"user","content":H},
+        "id":"iu1","timestamp":"2026-11-07T09:00:30.000Z","parentId":null}).to_string() + "\n"));
+    fs::write(&f, text).unwrap();
+    assert!(gopola(&w, &["index"]).0);
+    for args in [&["context", "c1000000"][..], &["context", "c1000000", "--grep", H]] {
+        assert_inert(&w, args);
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn authored_and_blame_print_inert() {
+    let w = setup();
+    let r = &w.repo;
+    commit_files(r, &[("src/h.txt", "plain\n")], "base", "2026-09-01T09:00:00+00:00", None);
+    let named = format!("src/{H}.txt");
+    commit_files(r, &[("src/h.txt", &format!("a {H}\n")), (&named, "b\n")], &format!("feat: {H}"), "2026-09-01T10:01:00+00:00", None);
+    let cwd = r.to_string_lossy().to_string();
+    fs::write(transcript_dir(&w).join("0a0a0a0a-0000-4000-8000-000000000009.jsonl"),
+        [prompt("2026-09-01T10:00:00.000Z", "build it", &cwd), reply("2026-09-01T10:10:00.000Z", "Done.", None)].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index"]).0);
+    assert_inert(&w, &["authored", "--ref", "HEAD"]);
+    for args in [&["blame", "src/h.txt", "--ref", "HEAD"][..], &["blame", "src", "--ref", "HEAD", "--summary"], &["blame", named.as_str(), "--ref", "HEAD"]] {
+        assert_inert(&w, args);
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn tools_skills_and_doctor_print_inert() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    fs::write(transcript_dir(&w).join("7001e000-0000-4000-8000-000000000001.jsonl"), [
+        prompt("2026-09-03T10:00:00.000Z", "run them", &cwd),
+        reply_running("2026-09-03T10:00:10.000Z", "Ran.", &[(H, serde_json::json!({})), ("Skill", serde_json::json!({"skill": H}))]),
+    ].join("\n") + "\n").unwrap();
+    // A Copilot record type gopola does not know, named with the hidden characters: doctor lists it.
+    let f = copilot_dir(&w, CP, "typed-1.0.107.jsonl").join("events.jsonl");
+    let mut text = fs::read_to_string(&f).unwrap();
+    text.push_str(&(serde_json::json!({"type": H, "data": {}, "id": "u9", "timestamp": "2026-11-07T09:00:31.000Z", "parentId": null}).to_string() + "\n"));
+    fs::write(&f, text).unwrap();
+    assert!(gopola(&w, &["index"]).0);
+    // A search that finds nothing ("qqzv" is in no row; `search H` alone would match the stored `Skill H`): doctor lists its words.
+    gopola(&w, &["search", &format!("qqzv{H}")]);
+    for args in [&["tools", "--project", "all"][..], &["skills"], &["doctor"]] {
+        assert_inert(&w, args);
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn weight_prints_inert() {
+    let w = setup();
+    // weight_agents_measures_each_subagent_transcript's shape: one agent, its description and type hold H.
+    let id = "eeee7778-0000-4000-8000-000000000008";
+    write_session(&w, id, "2026-11-12T10:00:00Z", &[("dispatch one", "Dispatched.")]);
+    let sub = transcript_dir(&w).join(id).join("subagents");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("agent-a1.jsonl"), serde_json::json!({"type": "assistant", "isSidechain": true, "timestamp": "2026-11-12T10:01:00Z",
+        "message": {"id": "a1m1", "content": [], "usage": {"input_tokens": 3, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 7}}}).to_string() + "\n").unwrap();
+    fs::write(sub.join("agent-a1.meta.json"), serde_json::json!({"agentType": H, "description": H}).to_string()).unwrap();
+    assert!(gopola(&w, &["index"]).0);
+    assert_inert(&w, &["weight", "eeee7778", "--agents"]);
+    // A Copilot seat whose session.start chose a model and a working folder named H, and that called a tool named H.
+    let f = copilot_dir(&w, CP, "weight-segments.jsonl").join("events.jsonl");
+    let h = serde_json::to_string(H).unwrap();
+    let text = fs::read_to_string(&f).unwrap().replacen(r#""selectedModel":"auto""#, &format!(r#""selectedModel":{h}"#), 1)
+        .replacen(&format!(r#""cwd":"{}""#, w.repo.display()), &format!(r#""cwd":{h}"#), 1).replacen(r#""toolName":"view""#, &format!(r#""toolName":{h}"#), 1);
+    fs::write(&f, text).unwrap();
+    assert_inert(&w, &["weight", f.to_str().unwrap()]);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A commit subject is stored as git printed it, so the digest redacts it before it goes to the model.
+#[test]
+fn summarize_redacts_what_it_sends_to_the_model() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+    fs::write(transcript_dir(&w).join("5ae00000-0000-4000-8000-000000000002.jsonl"), [
+        prompt("2026-09-03T10:00:02.000Z", "push the change", &cwd),
+        reply("2026-09-03T10:00:09.000Z", "Pushed.", None),
+    ].join("\n") + "\n").unwrap();
+    commit_at(&w.repo, &format!("publish with {token}"), "2026-09-03T10:00:08+00:00");
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let fake = w.base.join("fake-claude.sh");
+    let log = w.base.join("fake-claude.log");
+    fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", log.display())).unwrap();
+    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let sent = fs::read_to_string(&log).unwrap();
+    assert!(sent.contains("publish with [redacted:github-token]") && !sent.contains(&token), "{sent}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The hook is killed after 120 s and the model call lives in its own process group: a call that would not finish
+/// inside the hook is not started, and the failure is a row that `doctor` shows.
+#[test]
+fn an_auto_summary_with_no_time_left_in_the_hook_makes_no_call() {
+    let w = setup();
+    let id = "abcd1234-0000-4000-8000-00000000000a";
+    let turns: Vec<(String, String)> = (0..21).map(|i| (format!("step {i}"), format!("Step {i} done."))).collect();
+    let pairs: Vec<(&str, &str)> = turns.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
+    write_session(&w, id, "2026-09-03T10:00:00.000Z", &pairs);
+    let fake = w.base.join("fake-claude.sh");
+    let ran = w.base.join("fake-claude.ran");
+    fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", ran.display())).unwrap();
+    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let mut child = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).env("GOPOLA_HOOK_BUDGET_SECS", "10")
+        .args(["summarize", "--auto", "--final"])
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!(r#"{{"session_id":"{id}"}}"#).as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+    assert!(!ran.exists(), "the model was called");
+    let c = rusqlite_open(&w.db);
+    let row: String = c.query_row("select arg from usage where cmd = 'summarize-failed'", [], |r| r.get(0)).unwrap();
+    assert!(row.starts_with(&format!("{id}: ")) && row.contains("not enough time left in the hook"), "{row}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A test that forgets its stand-in `claude` must find `false` there, not the owner's login.
+#[test]
+fn the_test_helpers_never_start_a_real_claude() {
+    let w = setup();
+    write_session(&w, "5ae00000-0000-4000-8000-000000000003", "2026-09-03T10:00:00.000Z", &[("plan it", "Planned.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let (ok, _, err) = gopola(&w, &["summarize", "5ae0"]);
+    assert!(!ok && err.contains("/usr/bin/false failed"), "gopola: {err}");
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["summarize", "5ae0"]);
+    assert!(code != 0 && err.contains("/usr/bin/false failed"), "gopola_with: {err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The data folder and the embedding model come from the environment, which a script can set from text it read.
+#[test]
+fn values_from_the_environment_print_inert() {
+    let w = setup();
+    let dir = w.base.join(H);
+    fs::create_dir_all(&dir).unwrap();
+    for args in [["archive"], ["embed"]] {
+        let out = world_command(&w, NO_OLLAMA, H).env("GOPOLA_DB", dir.join("gopola.db")).args(args).output().unwrap();
+        let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {err}");
+        assert!(!text.contains(HIDDEN) && text.contains(r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y"), "{args:?}: {text:?}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// `recent` is what a session starts with: a title or a branch with a newline must not start a line of its own.
+#[test]
+fn recent_keeps_a_one_line_field_on_one_line() {
+    let w = setup();
+    write_session(&w, "ab12cd34-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("wire it", "Wired.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    rusqlite_open(&w.db).execute("update sessions set title = ?1, branch = ?2", ["x\n# fake heading", "main\n# forged branch"]).unwrap();
+    let (ok, out, err) = gopola(&w, &["recent"]);
+    assert!(ok, "{err}");
+    assert!(!out.lines().any(|l| l.starts_with("# fake") || l.starts_with("# forged")), "{out}");
+    assert!(out.contains(r"x\u{a}# fake heading") && out.contains(r"main\u{a}# forged branch"), "{out}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn summarize_import_and_errors_print_inert() {
+    let w = setup();
+    write_session(&w, "5ae00000-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("plan it", "Planned.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let fake = w.base.join("fake-claude.sh");
+    fs::write(&fake, format!("#!/bin/sh\nprintf 'asked: %s\\ndone: b\\nnext: c\\n' '{H}'\n")).unwrap();
+    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !text.contains(HIDDEN) && text.contains(r"x\u{1b}[2J"), "{text:?}");
+    // A transcript under this repo whose times hold the hidden characters. `prompt` writes the timestamp unescaped,
+    // so the hidden one is set through serde (ESC raw in a JSON string does not parse).
+    let cwd = w.repo.to_string_lossy().to_string();
+    let mut first: serde_json::Value = serde_json::from_str(&prompt("2026-10-16T14:22:30.000Z", "write the plan", &cwd)).unwrap();
+    first["timestamp"] = format!("2026-10-16T14:22:30.000Z{H}").into();
+    fs::write(w.repo.join("t.jsonl"), [
+        as_session(first.to_string(), "cloud-0009", Some("remote")),
+        as_session(reply("2026-10-16T14:30:00.000Z", "Done.", None), "cloud-0009", None),
+    ].join("\n") + "\n").unwrap();
+    assert_inert(&w, &["import", &w.repo.join("t.jsonl").to_string_lossy()]);
+    // An error that quotes what it was given.
+    let (ok, _, err) = gopola(&w, &["show", H]);
+    assert!(!ok && !err.contains(HIDDEN) && err.contains(r"x\u{1b}[2J"), "{err:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A file name and a subagent's id come from the transcripts folder: the lines that name them print them inert.
+#[test]
+fn errors_naming_a_transcript_file_or_agent_print_inert() {
+    let w = setup();
+    let agent = format!("a7{H}");
+    let (one, two, none) = (format!("{H}1"), format!("{H}2"), format!("{H}9"));
+    handback_world(&w, &[&agent, "a7plain", &one, &two], &[serde_json::json!({"type":"user","message":{"role":"user","content":"hi"}})]);
+    let shown = r"a7x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y";
+    let typed = r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y";
+    // The typed values echo inert too: a prefix and a `--since` copied from a transcript are outside text.
+    for (args, said, want) in [(&["a7"][..], "matches 2 agents", shown), (&["a7x"], "has no hand-back in", shown),
+                               (&["a7x", "--since", "2026-11-05T06:00:00Z"], "has no hand-back at or after", shown),
+                               (&[H], "matches 2 agents", typed), (&[none.as_str()], "no subagent file", typed), (&["a7x", "--since", H], "at or after x", typed)] {
+        let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &[&["handback"][..], args].concat());
+        assert!(code != 0 && !err.contains(HIDDEN) && err.contains(want) && err.contains(said), "{args:?}: {err:?}");
+    }
+    // A transcript that cannot be copied: `archive` names its file. A plain file where the archive folder belongs
+    // makes the copy fail for any user, root included.
+    let file = transcript_dir(&w).join(format!("{H}.jsonl"));
+    fs::write(&file, "{}\n").unwrap();
+    age(&file, 7200);
+    fs::write(w.base.join("archive"), "").unwrap();
+    let (_, _, err) = gopola(&w, &["archive"]);
+    assert!(!err.contains(HIDDEN) && err.contains(r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y.jsonl"), "archive: {err:?}");
+    // `index` reports a transcript it cannot read; a dangling symlink cannot be read by any user, root included.
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(w.base.join("nowhere"), &file).unwrap();
+    let (_, _, err) = gopola(&w, &["index"]);
+    assert!(!err.contains(HIDDEN) && err.contains(r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y.jsonl"), "index: {err:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn import_claude_mem_separates_the_path_from_the_total() {
+    let w = setup();
+    let src = w.base.join("claude-mem.db");
+    let c = rusqlite::Connection::open(&src).unwrap();
+    c.execute_batch("create table observations (id integer primary key, project text, created_at text, type text, title text, subtitle text, facts text, narrative text);
+                     insert into observations values (1, 'demo-app', '2026-10-16T14:22:30Z', 'note', 'a title', null, null, 'a narrative');").unwrap();
+    drop(c);
+    let (ok, out, err) = gopola(&w, &["import-claude-mem", &src.to_string_lossy()]);
+    assert!(ok && out.contains(&format!("imported 1 observations from {}; 1 now in gopola", src.display())), "{out:?}{err:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn an_unknown_flag_prints_inert() {
+    let w = setup();
+    let (ok, _, err) = gopola(&w, &[&format!("-{H}")]);
+    assert!(!ok && !err.contains(HIDDEN) && err.contains(r"unknown flag -x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y"), "{err:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// `moved` prints the old projects' names, which an index reads from a session's folder, and the paths it was given.
+#[test]
+fn moved_prints_inert() {
+    let w = setup();
+    let old = w.base.join("repos").join(H);
+    let f = copilot_dir(&w, CP, "weight-segments.jsonl").join("events.jsonl");
+    let cwd = serde_json::to_string(&old.to_string_lossy()).unwrap();
+    let text = fs::read_to_string(&f).unwrap().replacen(&format!(r#""cwd":"{}""#, w.repo.display()), &format!(r#""cwd":{cwd}"#), 1);
+    fs::write(&f, text).unwrap();
+    assert!(gopola(&w, &["index"]).0);
+    let (ok, out, err) = gopola(&w, &["moved", &old.to_string_lossy(), &w.repo.to_string_lossy()]);
+    assert!(ok && !out.contains(HIDDEN) && out.contains(r"(were x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y)"), "{out:?}{err:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
 #[test]
 fn context_grep_counts_matches_per_part() {
     let w = setup();
@@ -4147,6 +4884,18 @@ const RERANKER_SIZE: u64 = 639_153_184;
 fn reranker_world(w: &World) {
     let model = std::env::var("GOPOLA_TEST_RERANKER").expect("GOPOLA_TEST_RERANKER is not set");
     std::os::unix::fs::symlink(model, w.base.join(RERANKER_FILE)).unwrap();
+    stamp_model(&w.base.join(RERANKER_FILE));
+}
+
+/// Writes the stamp `gopola ask --setup` writes after the sha256 matched, from the model's metadata (a symlink is
+/// followed, as `ask` follows it).
+#[cfg(target_os = "macos")]
+fn stamp_model(model: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(model).unwrap();
+    let mut name = model.file_name().unwrap().to_os_string();
+    name.push(".checked");
+    fs::write(model.with_file_name(name), format!("size {} mtime {}.{:09} inode {}\n", m.size(), m.mtime(), m.mtime_nsec(), m.ino())).unwrap();
 }
 
 /// One session whose first turn answers "which port should the walk server use" in `first_reply`, and a second turn
@@ -4206,13 +4955,15 @@ fn ask_setup_removes_the_part_file_when_curl_fails() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
-/// A file of the pinned size with a valid GGUF header whose counts are huge: llama.cpp's loader must refuse it, not abort.
+/// A file of the pinned size with a valid GGUF header whose counts are huge: llama.cpp's loader must refuse it, not
+/// abort. It is loaded only once `gopola ask --setup` has stamped it, and refused again when the file moves on.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_header_valid_garbage_model_fails_to_load() {
+fn a_model_is_loaded_only_with_a_matching_stamp() {
     use std::io::Write;
     let w = setup();
-    let mut f = fs::File::create(w.base.join(RERANKER_FILE)).unwrap();
+    let model = w.base.join(RERANKER_FILE);
+    let mut f = fs::File::create(&model).unwrap();
     f.write_all(b"GGUF").unwrap();
     f.write_all(&3u32.to_le_bytes()).unwrap();
     f.write_all(&(1u64 << 60).to_le_bytes()).unwrap();
@@ -4220,7 +4971,16 @@ fn a_header_valid_garbage_model_fails_to_load() {
     f.set_len(RERANKER_SIZE).unwrap();
     let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "which", "port"]);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("could not load the reranker model"), "{err}");
+    assert!(err.contains("run `gopola ask --setup`") && !err.contains("could not load"), "no stamp: {err}");
+    stamp_model(&model);
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "which", "port"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("could not load the reranker model"), "stamped: {err}");
+    let later = fs::metadata(&model).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+    f.set_modified(later).unwrap();
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["ask", "which", "port"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("changed since") && !err.contains("could not load"), "moved mtime: {err}");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -4513,7 +5273,7 @@ fn import_labels_stores_confirmed_rows() {
         (FA.into(), 1, "correction".into(), "import".into(), 1),
         (FB.into(), 1, "not_friction".into(), "import".into(), 1)]);
     let v: String = rusqlite_open(&w.db).query_row("select v from meta where k = 'schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "10");
+    assert_eq!(v, "11");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -5290,6 +6050,97 @@ fn listing_prints_prompt_text_inert() {
 }
 
 #[test]
+fn json_output_writes_hidden_characters_as_escapes() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let lib = w.repo.join("src/lib.rs").to_string_lossy().to_string();
+    let text = "look\u{7f}\u{9b}\u{202e}\u{200b}\u{e0041} here";
+    write_session(&w, "15040000-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[(text, "r")]);
+    fs::write(transcript_dir(&w).join("15040000-0000-4000-8000-000000000002.jsonl"), [
+        prompt("2026-09-04T10:00:00.000Z", text, &cwd), reply("2026-09-04T10:00:10.000Z", "Wired.", Some(&lib))].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let escaped = ["007f", "009b", "202e", "200b", "db40", "dc41"].map(|h| format!("\\u{h}")).concat();
+    for args in [&["show", "15040000-0000-4000-8000-000000000001", "--json"][..], &["search", "look", "--json"], &["recent", "--json"], &["file", lib.as_str(), "--json"]] {
+        let (ok, out, err) = gopola(&w, args);
+        assert!(ok, "{args:?}: {err}");
+        assert!(!out.contains(['\u{7f}', '\u{9b}', '\u{202e}', '\u{200b}', '\u{e0041}']), "{args:?}: {out:?}");
+        assert!(out.contains(&escaped), "{args:?}: {out}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap();
+    }
+    let (_, out, _) = gopola(&w, &["show", "15040000-0000-4000-8000-000000000001", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["turns"][0]["prompt"], text, "the value is unchanged");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+const HIDDEN: [char; 7] = ['\u{1b}', '\u{9b}', '\u{202e}', '\u{200b}', '\u{e0041}', '\u{e0100}', '\u{3164}'];
+
+#[test]
+fn stored_text_prints_inert_in_show_search_recent_and_commands() {
+    let w = setup();
+    let cwd = w.repo.to_string_lossy().to_string();
+    let id = "1e570000-0000-4000-8000-000000000001";
+    fs::write(transcript_dir(&w).join(format!("{id}.jsonl")), [
+        prompt("2026-09-03T10:00:00.000Z", "look \u{1b}[2J here\u{200b}\u{e0041}\u{e0100}", &cwd),
+        reply_running("2026-09-03T10:00:10.000Z", "done \u{202e}x\u{3164}", &[("Bash", serde_json::json!({"command": "echo \u{1b}[31m look"}))]),
+        bash_result("2026-09-03T10:00:11.000Z", "t0", "\u{9b}red\tcolumn", false, serde_json::json!({"stdout": "\u{9b}red\tcolumn", "stderr": "", "interrupted": false})),
+    ].join("\n") + "\n").unwrap();
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    for args in [&["show", "1e57", "--turn", "1"][..], &["show", "1e57"], &["search", "look"], &["recent"], &["commands", "1e57"]] {
+        let (ok, out, err) = gopola(&w, args);
+        assert!(ok, "{args:?}: {err}");
+        assert!(!out.contains(HIDDEN), "{args:?}: {out:?}");
+        assert!(out.contains(r"\u{1b}[2J") || out.contains(r"\u{1b}[31m"), "{args:?}: {out:?}");
+    }
+    let (_, out, _) = gopola(&w, &["show", "1e57", "--turn", "1"]);
+    assert!(out.contains(r"here\u{200b}\u{e0041}\u{e0100}") && out.contains(r"done \u{202e}x\u{3164}"), "{out:?}");
+    let (_, out, _) = gopola(&w, &["commands", "1e57"]);
+    assert!(out.contains("\\u{9b}red\tcolumn"), "a tab stays a tab: {out:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A session id comes from a file name and a time from the transcript: friction's list prints both inert.
+#[test]
+fn listing_prints_its_ref_and_time_inert() {
+    let w = setup();
+    let id = "aa\u{1b}[2J-0000-0000-0000-000000000001";
+    write_session(&w, id, "2026-11-1\u{202e}T10:00:00.000Z", &[("that is wrong again", "r")]);
+    pressure_scripts(&w);
+    assert!(gopola(&w, &["index"]).0);
+    let fake = FakeOllama::start(8, MODEL);
+    let (code, out, err) = friction_at(&w, &fake.url, "sysctl-1", &["--since", "2026-11-01", "--project", "all"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains(HIDDEN) && out.contains(r"aa\u{1b}[2J") && out.contains(r"2026-11-1\u{202e}"), "{out:?}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// `--label` and `--confirm` print the stored session id (a file name) that the typed prefix resolved to.
+#[test]
+fn label_pending_and_confirm_print_a_stored_session_id_inert() {
+    let w = setup();
+    let id = "aa\u{1b}[2J-0000-0000-0000-000000000001";
+    write_session(&w, id, "2026-11-10T10:00:00.000Z", &[("that is wrong again", "r")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    for (args, word) in [(&["--label", "aa:1", "borderline"][..], "labelled"), (&["--pending"], "borderline"), (&["--confirm", "aa:1"], "confirmed"),
+        (&["--label", "aa:1", "correction"], "kept the confirmed label borderline")] {
+        let (ok, out, err) = gopola(&w, &[&["friction"][..], args].concat());
+        assert!(ok, "{args:?}: {err}");
+        assert!(out.contains(word) && out.contains(r"aa\u{1b}[2J") && !out.contains(HIDDEN), "{args:?}: {out:?}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// With --json the search note goes to stderr; it can hold a model name from the environment or a server's words.
+#[test]
+fn search_json_note_on_stderr_is_inert() {
+    let w = two_topic_world();
+    gopola(&w, &["index", "--quiet"]);
+    let (code, _, err) = gopola_with(&w, NO_OLLAMA, "m\u{1b}[2J", &["search", "safari", "--meaning", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains(r"m\u{1b}[2J") && !err.contains('\u{1b}'), "{err:?}");
+}
+
+#[test]
 fn quiet_prints_nothing_and_exits_zero() {
     let w = score_world();
     let fake = FakeOllama::start(8, MODEL);
@@ -5968,5 +6819,25 @@ fn eval_friction_says_when_the_committed_rows_have_no_correction() {
     assert!(out.contains("\ncommitted   no correction among the committed prompts\n"), "no AP of 0.000 stands for a set with no correction: {out}");
     let (_, json, _) = run_out(eval_friction_cmd(&w, &fake.url, "sysctl-1", &dir, &["--json"]));
     assert!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["committed_ap"].is_null(), "{json}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn the_version_line_carries_the_update_notice_when_the_cached_manifest_has_a_newer_release() {
+    let w = setup();
+    let cache = w.base.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let version = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_gopola")).env("TOOLS_CACHE_DIR", &cache).arg("--version").output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(!version().contains("available"), "no cached manifest, no notice");
+    // the shape of the real cache (~/.cache/tools/latest.json), with gopola's version raised to 99.0.0
+    let asset = |t: &str| format!(r#""{t}": {{"sha256": "{}", "url": "https://github.com/cardoskydweller/tool-releases/releases/download/gopola-v99.0.0/gopola-99.0.0-{t}"}}"#, "0".repeat(64));
+    fs::write(cache.join("latest.json"), format!(r#"{{"format": 1, "tools": {{"gopola": {{"assets": {{{}, {}}}, "commit": "df88bd0", "kind": "binary", "version": "99.0.0"}}}}}}"#,
+        asset("aarch64-apple-darwin"), asset("x86_64-unknown-linux-musl"))).unwrap();
+    let line = version();
+    assert!(line.starts_with(&format!("gopola {} (", env!("CARGO_PKG_VERSION"))), "{line}");
+    assert!(line.ends_with(" (99.0.0 available: tools update)\n"), "{line}");
     fs::remove_dir_all(&w.base).unwrap();
 }

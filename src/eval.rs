@@ -20,7 +20,7 @@ pub fn eval(o: &Opts, what: Option<&str>) -> Res {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod ask_score {
     use crate::ask::{self, NonTurn, Ranked};
-    use crate::transcript::{MAX_INPUT_BYTES, read_capped};
+    use crate::transcript::{MAX_INPUT_BYTES, clip, printable, read_capped};
     use serde_json::{Map, Value, json};
     use std::collections::{BTreeSet, HashMap};
     use std::path::Path;
@@ -85,10 +85,13 @@ mod ask_score {
         let shown = path.display();
         let text = read_capped(&path, MAX_INPUT_BYTES)?;
         let file: Value = serde_json::from_str(&text).map_err(|e| format!("{shown}: not JSON: {e}"))?;
-        let bad = || format!("{shown}: not an object of question ids, each an object of turn labels and lists of sentences");
-        file.as_object().ok_or_else(bad)?.iter().map(|(id, labels)| {
-            let turns = labels.as_object().ok_or_else(bad)?.iter().filter_map(|(label, s)| Some((label, s.as_array()?)))
-                .map(|(label, s)| Ok((label.clone(), s.iter().map(|s| s.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(bad)?)))
+        let name = |s: &str| printable(&clip(s, 80));
+        file.as_object().ok_or_else(|| format!("{shown}: not an object of question ids"))?.iter().map(|(id, labels)| {
+            let entry = labels.as_object()
+                .ok_or_else(|| format!("{shown}: {}: not an object of turn labels and lists of sentences", name(id)))?;
+            let turns = entry.iter().filter_map(|(label, s)| Some((label, s.as_array()?)))
+                .map(|(label, s)| Ok((label.clone(), s.iter().map(|s| s.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| format!("{shown}: {}: {}: a sentence is not a string", name(id), name(label)))?)))
                 .collect::<Result<_, String>>()?;
             Ok((id.clone(), turns))
         }).collect()
@@ -323,7 +326,7 @@ fn print_report(report: &serde_json::Value, phrasings: usize, questions: usize, 
         time["warm_phrasings"], secs(&time["search_rerank_median_s"]), secs(&time["search_rerank_p90_s"]),
         secs(&time["rerank_median_s"]), secs(&time["rerank_p90_s"]));
     println!("slowest: {} {}, {} for search + rerank", printable(time["slowest_id"].as_str().unwrap_or("-")),
-        time["slowest_phrasing"].as_str().unwrap_or("-"), secs(&time["slowest_search_rerank_s"]));
+        printable(time["slowest_phrasing"].as_str().unwrap_or("-")), secs(&time["slowest_search_rerank_s"]));
     println!("peak memory: {}", peak.map_or("unknown".to_string(), |mb| format!("{mb} MB")));
     println!("non-turn rule kept: {}", if report["non_turn_kept"] == "best_turn" { "D" } else { "A" });
 }
@@ -332,7 +335,7 @@ fn print_report(report: &serde_json::Value, phrasings: usize, questions: usize, 
 /// the hits are ranked by the reranker, and both non-turn rules are scored.
 #[cfg(target_os = "macos")]
 fn ask_eval(o: &Opts) -> Res {
-    use crate::{ask, cmds, embed, transcript::printable};
+    use crate::{ask, cmds, embed, transcript::{json_text, printable}};
     let dir = std::path::Path::new(o.dir.as_deref().ok_or("eval ask needs --dir <eval folder>")?);
     let questions = ask_score::read_questions(dir)?;
     let gold = ask_score::read_gold_sentences(dir)?;
@@ -357,6 +360,7 @@ fn ask_eval(o: &Opts) -> Res {
     }
     let model = ask::model_path();
     ask::check_model_file(&model)?;
+    ask::check_stamp(&model)?;
     let start = std::time::Instant::now();
     let reranker = crate::rerank::load(&model)?;
     let load_s = start.elapsed().as_secs_f64();
@@ -366,7 +370,7 @@ fn ask_eval(o: &Opts) -> Res {
         if !scorer.fits(text) {
             return Err(format!("{} {phrasing}: the question is too long to score", printable(&q.id)).into());
         }
-        let ranked = ask::rank(&mut scorer, text, &docs)?;
+        let ranked = ask::rank(&mut scorer, text, &docs, ask::SentencesOf::BestTurn)?;
         runs.push(ask_score::Run {
             id: q.id.clone(), phrasing, client: q.client, expects_answer: q.expects_answer,
             gold: q.gold.clone(), gold_sessions: q.gold_sessions.clone(),
@@ -382,8 +386,8 @@ fn ask_eval(o: &Opts) -> Res {
         let label = |r: &ask_score::Run, i: Option<usize>| i.map(|i| printable(&r.labels[i]));
         let rows: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::json!({"id": r.id, "phrasing": r.phrasing,
             "top": label(r, r.ranked.top), "best_turn": label(r, r.ranked.best_turn), "score": r.ranked.top.and_then(|i| r.ranked.scores[i])})).collect();
-        println!("{}", serde_json::json!({"phrasings": runs.len(), "questions": questions.len(), "load_s": (load_s * 100.0).round() / 100.0,
-            "time": time, "peak_footprint_mb": peak, "non_turn": scored["non_turn"], "non_turn_kept": scored["non_turn_kept"], "rows": rows}));
+        println!("{}", json_text(&serde_json::json!({"phrasings": runs.len(), "questions": questions.len(), "load_s": (load_s * 100.0).round() / 100.0,
+            "time": time, "peak_footprint_mb": peak, "non_turn": scored["non_turn"], "non_turn_kept": scored["non_turn_kept"], "rows": rows})));
     } else {
         print_report(&scored, runs.len(), questions.len(), load_s, &time, peak);
     }
@@ -632,5 +636,16 @@ mod tests {
         // The committed sentences file is required when there is no local one.
         let bare = eval_folder("bare", &[("ask.jsonl", ROW)]);
         assert!(read_gold_sentences(&bare).unwrap_err().contains("ask-sentences.json"));
+    }
+
+    #[test]
+    fn a_bad_sentences_entry_names_its_question() {
+        let entry = |name: &str, text: &str| read_gold_sentences(&eval_folder(name, &[("ask-sentences.json", text)])).unwrap_err();
+        let e = entry("bad-entry", r#"{"q07": 3}"#);
+        assert!(e.contains("ask-sentences.json: q07: "), "{e}");
+        let e = entry("bad-sentence", r#"{"q07": {"aaaaaaaa:1": [1]}}"#);
+        assert!(e.contains("ask-sentences.json: q07: aaaaaaaa:1: "), "{e}");
+        let e = entry("hidden-id", r#"{"q\u001b07": 3}"#);
+        assert!(e.contains(r"q\u{1b}07") && !e.contains('\u{1b}'), "{e}");
     }
 }

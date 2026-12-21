@@ -13,15 +13,20 @@
 //! - `task_notification`: a `user` record whose text is `<task-notification>` with `<task-id>` = the agent
 //!   and the report inline in `<result>` (older harness, or an agent that did not call SubagentHandback).
 //! - `tool_result`: the result of a foreground `Agent` call, `toolUseResult.agentId` with the text in `content`.
-//! A notification or tool result that only says the report "was delivered ... as a message" is skipped.
+//!
+//! A notification or tool result that only says the report "was delivered ... as a message" is skipped,
+//! and so is a notification whose result says the agent "has not reported yet".
 
 use crate::cmds::Opts;
 use crate::index::projects_root;
+use crate::transcript::{json_text, printable, say};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const DELIVERED: &str = "was delivered to you as a message from";
+/// The harness's interim notice for an agent that is still waiting on its own background work: not a report.
+const NOT_YET: &str = "This agent has not reported yet:";
 
 /// Agent id -> every session transcript that holds a file of it (a resumed or copied agent can sit under
 /// two sessions), for every subagent file whose id starts with `prefix`.
@@ -62,7 +67,7 @@ fn between<'a>(s: &'a str, open: &str, close: &str) -> Option<&'a str> {
 fn notification(s: &str, id: &str) -> Option<String> {
     if between(s, "<task-id>", "</task-id>") != Some(id) { return None }
     let r = &s[s.find("<result>")? + 8..s.rfind("</result>")?];
-    (!r.contains(DELIVERED)).then(|| r.to_string())
+    (!r.contains(DELIVERED) && !r.trim_start().starts_with(NOT_YET)).then(|| r.to_string())
 }
 
 pub(crate) fn hand_back(v: &Value, id: &str) -> Option<(&'static str, String)> {
@@ -97,11 +102,11 @@ pub fn run(o: &Opts, prefix: Option<&str>) -> i32 {
     if agents.len() > 1 {
         let names: Vec<_> = agents.keys().take(5).cloned().collect();
         let more = if agents.len() > 5 { ", ..." } else { "" };
-        eprintln!("gopola: '{prefix}' matches {} agents: {}{more}", agents.len(), names.join(", "));
+        eprintln!("gopola: '{}' matches {} agents: {}{more}", printable(prefix), agents.len(), printable(&names.join(", ")));
         return 2;
     }
     let Some((id, parents)) = agents.into_iter().next() else {
-        eprintln!("gopola: no subagent file agent-{prefix}*.jsonl under {}/*/*/subagents", projects_root().display());
+        eprintln!("gopola: no subagent file agent-{}*.jsonl under {}/*/*/subagents", printable(prefix), printable(&projects_root().display().to_string()));
         return 1;
     };
     // Every hand-back in every parent, ordered by the record's timestamp; in one file, the later line last.
@@ -123,27 +128,27 @@ pub fn run(o: &Opts, prefix: Option<&str>) -> i32 {
         let second = |t: &str| t.split(['.', 'Z']).next().unwrap_or(t).to_string();
         let after: Vec<_> = all.into_iter().filter(|h| second(&h.0) >= second(since)).collect();
         if after.is_empty() {
-            eprintln!("gopola: agent {id} has no hand-back at or after {since} in {}", read());
+            eprintln!("gopola: agent {} has no hand-back at or after {} in {}", printable(&id), printable(since), printable(&read()));
             return 1;
         }
         if o.json {
             let list: Vec<Value> = after.iter().map(|(ts, p, shape, text)| json!({"ts": ts, "transcript": p, "shape": shape, "text": text.trim_end()})).collect();
-            println!("{}", json!({"agent": id, "handbacks": list}));
+            println!("{}", json_text(&json!({"agent": id, "handbacks": list})));
         } else {
             let parts: Vec<String> = after.iter().map(|(ts, _, _, text)| format!("--- hand-back {ts} ---\n{}", text.trim_end())).collect();
-            println!("{}", parts.join("\n\n"));
+            say!("{}", parts.join("\n\n"));
         }
         return 0;
     }
     let Some((_, parent, shape, text)) = all.pop() else {
-        eprintln!("gopola: agent {id} has no hand-back in {} (the agent may still be running)", read());
+        eprintln!("gopola: agent {} has no hand-back in {} (the agent may still be running)", printable(&id), printable(&read()));
         return 1;
     };
     let text = text.trim_end();
     if o.json {
-        println!("{}", json!({"agent": id, "transcript": parent, "shape": shape, "text": text}));
+        println!("{}", json_text(&json!({"agent": id, "transcript": parent, "shape": shape, "text": text})));
     } else {
-        println!("{text}");
+        say!("{text}");
     }
     0
 }

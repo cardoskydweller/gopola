@@ -9,7 +9,7 @@
 //! history: the exact sha, else an equal `git patch-id --stable`, else the same subject (subject-only).
 
 use crate::cmds::{Opts, Res, short_id};
-use crate::transcript::clip;
+use crate::transcript::{clip, json_text, say};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -456,33 +456,33 @@ pub fn authored(o: &Opts, repo: Option<&str>) -> Res {
             "sha": sha, "date": r.date, "sessions": h.sessions, "match": h.kind.label(), "subject": r.subject,
             "added": add, "deleted": del, "merge": r.merge})).collect();
         let top_dirs: Vec<Value> = top.iter().take(10).map(|(d, (ad, de))| json!({"dir": d, "added": ad, "deleted": de})).collect();
-        println!("{}", json!({"repo": a.toplevel, "project": a.project, "ref": a.refname, "identity": a.identity,
+        println!("{}", json_text(&json!({"repo": a.toplevel, "project": a.project, "ref": a.refname, "identity": a.identity,
             "since": o.since, "path": path, "commits": commits,
             "summary": {"commits": rows.len(), "sessions": sessions.len(), "added": added, "deleted": deleted,
                         "files": files.len(), "top_dirs": top_dirs, "match": kinds, "outside_path": outside},
-            "not_counted": attribution_json(&a)}));
+            "not_counted": attribution_json(&a)})));
         return Ok(());
     }
     let under = path.as_deref().map(|p| format!("  under {p}/")).unwrap_or_default();
     let since = o.since.as_deref().map(|s| format!("  since {s}")).unwrap_or_default();
-    println!("# authored  {}  {}{since}{under}  (sessions commit as {})", a.project, a.refname, a.identity);
+    say!("# authored  {}  {}{since}{under}  (sessions commit as {})", a.project, a.refname, a.identity);
     for (sha, h, r, add, del) in &rows {
-        println!("{}  {}  {:<17}  {:<12} {:>6} {:>6}  {}", r.date, &sha[..9], clip(&short_sessions(&h.sessions), 17),
+        say!("{}  {}  {:<17}  {:<12} {:>6} {:>6}  {}", r.date, &sha[..9], clip(&short_sessions(&h.sessions), 17),
                  h.kind.label(), format!("+{add}"), format!("-{del}"), clip(&r.subject, 80));
     }
     let kinds_s: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
-    println!("{} commits from {} sessions · +{added} -{deleted} lines in {} files{} · match: {}",
+    say!("{} commits from {} sessions · +{added} -{deleted} lines in {} files{} · match: {}",
              rows.len(), sessions.len(), files.len(), path.as_deref().map(|p| format!(" under {p}/")).unwrap_or_default(),
              if kinds_s.is_empty() { "none".into() } else { kinds_s.join(", ") });
     if !top.is_empty() {
         let t: Vec<String> = top.iter().take(5).map(|(d, (ad, _))| format!("{d} +{ad}")).collect();
-        println!("top directories (lines added): {}", t.join(" · "));
+        say!("top directories (lines added): {}", t.join(" · "));
     }
     if outside > 0 {
-        println!("{outside} more session commits change no line under {}/", path.as_deref().unwrap_or(""));
+        say!("{outside} more session commits change no line under {}/", path.as_deref().unwrap_or(""));
     }
     let n = attribution_line(&a);
-    if !n.is_empty() { println!("{n}"); }
+    if !n.is_empty() { say!("{n}"); }
     Ok(())
 }
 
@@ -577,24 +577,24 @@ pub fn blame(o: &Opts, target: Option<&str>) -> Res {
         if o.json {
             let fs: Vec<Value> = per_file.iter().map(|(f, t, c, _)| json!({"file": f, "total": t, "claude": c,
                 "pct": (pct(*c, *t) * 10.0).round() / 10.0})).collect();
-            println!("{}", json!({"repo": a.toplevel, "ref": a.refname, "identity": a.identity, "path": spec,
+            println!("{}", json_text(&json!({"repo": a.toplevel, "ref": a.refname, "identity": a.identity, "path": spec,
                 "files": fs, "total": total, "claude": claude, "session_commits": a.hits.len(),
-                "not_counted": attribution_json(&a)}));
+                "not_counted": attribution_json(&a)})));
             return Ok(());
         }
-        println!("# blame {spec} @ {}: {claude} of {total} lines from Claude sessions ({:.1}%) in {with} of {} files",
+        say!("# blame {spec} @ {}: {claude} of {total} lines from Claude sessions ({:.1}%) in {with} of {} files",
                  a.refname, pct(claude, total), per_file.len());
-        println!("{:>7} {:>7} {:>6}  file", "claude", "total", "%");
+        say!("{:>7} {:>7} {:>6}  file", "claude", "total", "%");
         for (f, t, c, _) in per_file.iter().filter(|f| f.2 > 0) {
-            println!("{c:>7} {t:>7} {:>6.1}  {f}", pct(*c, *t));
+            say!("{c:>7} {t:>7} {:>6.1}  {f}", pct(*c, *t));
         }
         let rest: Vec<&(String, usize, usize, Vec<Line>)> = per_file.iter().filter(|f| f.2 == 0).collect();
         if !rest.is_empty() {
-            println!("{} files with no lines from Claude sessions ({} lines)", rest.len(), rest.iter().map(|f| f.1).sum::<usize>());
+            say!("{} files with no lines from Claude sessions ({} lines)", rest.len(), rest.iter().map(|f| f.1).sum::<usize>());
         }
-        println!("{} session commits on {} (sessions commit as {})", a.hits.len(), a.refname, a.identity);
+        say!("{} session commits on {} (sessions commit as {})", a.hits.len(), a.refname, a.identity);
         let n = attribution_line(&a);
-        if !n.is_empty() { println!("{n}"); }
+        if !n.is_empty() { say!("{n}"); }
         return Ok(());
     }
     if o.json {
@@ -604,12 +604,12 @@ pub fn blame(o: &Opts, target: Option<&str>) -> Res {
                 "text": l.text})).collect();
             json!({"file": f, "total": t, "claude": c, "lines": ls})
         }).collect();
-        println!("{}", json!({"repo": a.toplevel, "ref": a.refname, "identity": a.identity, "files": fs,
-            "total": total, "claude": claude, "not_counted": attribution_json(&a)}));
+        println!("{}", json_text(&json!({"repo": a.toplevel, "ref": a.refname, "identity": a.identity, "files": fs,
+            "total": total, "claude": claude, "not_counted": attribution_json(&a)})));
         return Ok(());
     }
     for (f, t, c, lines) in &per_file {
-        println!("# {f} @ {}: {c} of {t} lines from Claude sessions ({:.1}%)", a.refname, pct(*c, *t));
+        say!("# {f} @ {}: {c} of {t} lines from Claude sessions ({:.1}%)", a.refname, pct(*c, *t));
         let who = |l: &Line| a.hits.get(&l.sha).map(|h| {
             let first = short_id(h.sessions.iter().next().map(String::as_str).unwrap_or("")).to_string();
             if h.sessions.len() > 1 { format!("{first}+{}", h.sessions.len() - 1) } else { first }
@@ -619,11 +619,11 @@ pub fn blame(o: &Opts, target: Option<&str>) -> Res {
             for (i, l) in lines.iter().enumerate().filter(|(_, l)| a.hits.contains_key(&l.sha)) {
                 by_session.entry(who(l)).or_default().push(i + 1);
             }
-            for (s, ns) in by_session { println!("{s}  {}", fold_ranges(&ns)) }
+            for (s, ns) in by_session { say!("{s}  {}", fold_ranges(&ns)) }
             continue;
         }
         for (i, l) in lines.iter().enumerate() {
-            println!("{:>5} {} {:<10} {}", i + 1, &l.sha[..9.min(l.sha.len())], who(l), l.text);
+            say!("{:>5} {} {:<10} {}", i + 1, &l.sha[..9.min(l.sha.len())], who(l), l.text);
         }
     }
     Ok(())
