@@ -16,7 +16,10 @@ Every command, what it prints, and how it gets its facts. The [README](../README
 Common rules:
 
 - Every command takes `--json`.
-- A session is named by any unique prefix of its id (`5ca1ab1e`).
+- A session is named by any unique prefix of its id (`5ca1ab1e`). The prefix is plain text: `%` and `_` in it are
+  characters, not wildcards.
+- `help` and `version` are commands only as the first word (`gopola search help` searches for the word `help`).
+  `--` ends the flags: every word after it is a word, even one that starts with `-`.
 - `--project P` picks a project by name. `--project all` searches every project. The default is the project of the
   current directory; `ask` is the exception and searches all projects unless `--project` is given. `friction --since`
   follows the default.
@@ -128,7 +131,10 @@ Checks, one line each:
   does not know (a subagent's rollout shows here as `subagent.session_meta`), the lines of a known type gopola cannot
   read, per session, and how many Codex sessions there are, by CLI version. A rollout Codex has compressed is read
   through; one that only gopola's archive still holds is left out;
-- how many turns have meaning-search vectors, and whether Ollama answers;
+- how many turns have meaning-search vectors; when `GOPOLA_OLLAMA` names a host off this Mac and `GOPOLA_OLLAMA_REMOTE=1`
+  allows it, a line that names the host ("session text goes to <host> over https"); and whether Ollama answers;
+- `summarize --auto`: whether a run failed or timed out since the last summary was stored, and if so how many, and
+  when and why the last one did (the line stays until the next summary is stored);
 - friction scoring, one line: how many deferred and failed runs the last 30 days hold, and whether any session that
   ended more than 30 minutes ago in that time still has unscored prompts. If some do, the line gives the
   `gopola friction --since <date> --project all` that scores them and what it costs. A run still in progress is not
@@ -158,7 +164,9 @@ transcripts that `import` copied into `imports/` next to the database.
 A turn is one of your prompts, up to your next prompt. It stores:
 
 - your words, verbatim;
-- the last text block of the assistant's reply;
+- every text block of the assistant's reply, joined by a blank line, so that a first answer or a concession before
+  the last block is searchable; the last record's text is kept apart as the closing line that `recent`, `timeline`,
+  the turn list of `show` and the digest that `summarize` sends print;
 - the files the assistant edited or wrote;
 - each Bash command and each skill (`Skill <name> <args>`) it ran.
 
@@ -204,6 +212,18 @@ real directories (`my_app`, `.claude`).
   and is never sent to a model.
 - Secret-shaped strings are replaced with `[redacted:<kind>]` before storage and in every command's output: AWS
   keys, GitHub and Slack tokens, `sk-` keys, JWTs, bearer tokens and PEM private keys.
+- What any command prints from stored text (a transcript, a commit, a file's line, a report, a model's summary)
+  has its control characters (C0, DEL and C1; text of several lines keeps its newlines and tabs), bidi controls and
+  every Unicode default-ignorable character (zero-width spaces, tag characters and the like) written out as
+  `\u{…}`, in its text and in its errors, so that it cannot move a terminal or hide text. Left as they are, because
+  they shape text: the variation selectors U+FE0E and U+FE0F (text and emoji presentation), the zero-width joiner and
+  non-joiner, and the soft hyphen. The selectors U+FE00 to U+FE0D are always written out. A selector, joiner or soft
+  hyphen that directly follows another one is written out, because a run of them can carry hidden data; a joiner right
+  after a selector that stays (❤️‍🔥) stays too. A joiner directly after an ASCII character, a whitespace character
+  (a no-break space included) or U+2800 is written out as well: it means nothing there. Every `--json` document writes the same characters as `\u` escapes in the JSON encoding (a character above
+  U+FFFF as two escapes), so a parser reads back the stored text unchanged; a script that prints such a value with
+  `jq -r` prints the characters themselves. `ask --json` is the one exception: its answer values already hold the
+  written-out text (`\u{1b}` as six characters), so `jq -r` prints them safely.
 - The transcripts on disk are never changed.
 
 ### Incremental indexing
@@ -356,12 +376,13 @@ ancestor's. The tests use it.
 ### The tables
 
 `gopola.db` is one SQLite file. gopola upgrades an older database in place when it opens it, and records the schema
-version (10) in `meta`.
+version (11) in `meta`. Moving a database from schema 10 to 11 makes the next `index` read every transcript once more;
+summaries, commits, labels, scores and vectors stay.
 
 | Table | One row per | What it holds |
 |---|---|---|
 | `sessions` | session | The id, project, launch directory, task worktree, branch, first and last timestamp, first prompt and title; the harness (`claude`, `copilot` or `codex`), its version, and whether the session is a scripted run; the prompt count and the transcript's path; how far `index` has read it (the bytes read, and the byte and turn number where the last turn began); the summary, when it was made and at how many turns. |
-| `turns` | turn of a session | The timestamp, your prompt, the last text of the reply, the files edited (a JSON list), the tools used (JSON, name to count) and the commands run (a JSON list). |
+| `turns` | turn of a session | The timestamp, your prompt, the whole reply (every text block, joined by a blank line), the last record's text of the reply (`last_text`, the closing line), the files edited (a JSON list), the tools used (JSON, name to count) and the commands run (a JSON list). |
 | `turn_files` | file a turn touched | The path, and whether the turn edited or read it. `file` looks paths up here. |
 | `commits` | commit made during a session | The sha, timestamp and subject. |
 | `fts` | piece of searchable text | A full-text index (SQLite FTS5, with stemming) of every prompt, reply, turn's commands, title, summary, commit subject and imported observation, with its kind, what it points at (`<session>:<turn>`, a sha or an observation id), its project and its timestamp. |
@@ -562,7 +583,7 @@ Each `Agent` and `SendMessage` call of a session, in order. Each row has:
 - the agent the call reached, and for `Agent`, the model, type and whether it ran in the background;
 - the outcome: `async launched`, `completed`, `sent`, `not sent: <why>`, `refused: <first line>` or `no result`;
 - the hand-back: `returned <time>`, `stopped <time>` (the agent was killed, so its last text is not a report), or
-  `none`.
+  `none`. The interim notice that an agent "has not reported yet" is not a hand-back.
 
 Then the whole prompt or message. `--head N` cuts each prompt to N lines. `--grep` keeps the calls whose prompt or
 description contains the text.
@@ -653,7 +674,8 @@ Prints the last report a subagent returned to the session that started it, witho
 harness adds. Useful when an agent returned its report as its final message and wrote no report file.
 
 - Exit 0: a report was printed.
-- Exit 1: the agent has returned nothing yet (the message names the transcript it read).
+- Exit 1: the agent has returned nothing yet (the message names the transcript it read). The interim notice that an
+  agent "has not reported yet" is not a report: while it is all there is, the exit is 1.
 - Exit 2: no such agent, or the prefix matches two agents (the message names them).
 
 An agent resumed with `SendMessage` has several reports; the last one is printed. `--since <time>` prints every
@@ -672,7 +694,7 @@ it reliably. It reads four record shapes:
 | `task_notification` | `user`, text starting with `<task-notification>` | between `<result>` and `</result>` |
 | `tool_result` | `user`, with `toolUseResult.agentId` | `toolUseResult.content`, from a foreground `Agent` call |
 
-A notification that only says the report was delivered as a message holds no report and is skipped.
+A notification that only says the report was delivered as a message holds no report and is skipped; so is the interim notice that the agent "has not reported yet" because it waits on its own background work.
 
 `--json`: `{agent, transcript, shape, text}`; with `--since`, `{agent, handbacks: [{ts, transcript, shape, text}]}`.
 
@@ -742,7 +764,7 @@ system prompt, tool counts, and refusal sources. The call table is shown only wi
 complete call array and segment totals.
 For a refused shell command, a bare command name of 1–40 ASCII letters, digits, `.`, `_`, `+` or `-` is shown;
 an invoked path is shown as `<path>`, and any other command word as `?`.
-Zshguard rule names come from zshguard 0.13.0's list; other bracketed rule names are shown as `?`.
+Zshguard rule names come from zshguard 0.16.0's list; other bracketed rule names are shown as `?`.
 
 A segment with no shutdown is `killed`, even if later resumed; its wall time ends at its own last record.
 Read the report after the seat ends: a still-running seat also has no shutdown and will read as `killed`.
@@ -841,7 +863,15 @@ gopola works without any model. Four commands use one.
     gopola summarize --auto [--final]
 
 Sends a digest gopola already holds (prompts, closing lines, files, commit subjects, capped near 3k tokens) through
-`claude -p --bare --tools "" --no-session-persistence`, and stores three lines: `asked:`, `done:`, `next:`.
+`claude -p --safe-mode --tools "" --no-session-persistence`, and stores three lines: `asked:`, `done:`, `next:`.
+`--safe-mode` keeps hooks, CLAUDE.md, skills, plugins and MCP servers off and uses your own Claude login (the mode that
+earlier versions asked for reads only an API key, never the login, so it never worked for a user who signs in). The call gets 90 s (in a hook, at most what is left of 110 s after the `index` run, and no call is started with
+under 15 s left); the digest is redacted for secrets before it is sent. When it gives up,
+gopola ends the whole process group that it started. A failed or timed-out `--auto` run is recorded as a
+`summarize-failed` row, which `doctor` shows until the next summary is stored. Ctrl-C on a `summarize` that you ran by
+hand ends gopola but not the one call that it started. `GOPOLA_HOOK_BUDGET_SECS` is the number of seconds that a
+SessionEnd hook allows `summarize --auto` (default and highest value 110): set it 10 s under the hook's `timeout` if
+you set that below 120; it can only lower the budget.
 
 `--auto` is the Stop hook form. It reads the hook's JSON, indexes, and calls the model only when the session has
 reached 20 turns and grown by 20 since its last summary, and never inside a stop-hook continuation. `--final` (the
@@ -861,10 +891,22 @@ embedded twice. It uses no quota.
 | Variable | Default |
 |---|---|
 | `GOPOLA_OLLAMA` | `http://localhost:11434` |
+| `GOPOLA_OLLAMA_REMOTE` | unset |
 | `GOPOLA_EMBED_MODEL` | `embeddinggemma-2:270m` |
 | `GOPOLA_SYSCTL` | `/usr/sbin/sysctl` |
 
-`GOPOLA_OLLAMA` also serves `ask` and `friction`. `GOPOLA_SYSCTL` is `friction`'s: the program that it runs to read the
+`GOPOLA_OLLAMA` also serves `ask` and `friction`. Session text goes only to this Mac by default: `GOPOLA_OLLAMA` must
+name `localhost`, an IPv4 address in `127.0.0.0/8` or `[::1]`, over `http://` or `https://` (short forms such as `127.1`
+are not read as addresses). A name that resolves to this Mac, such as an `/etc/hosts` alias, counts as a remote host,
+because gopola does not resolve names. A remote host is used only when `GOPOLA_OLLAMA_REMOTE=1` is set and the
+address starts with `https://`; gopola then checks its certificate against the system trust store,
+and `doctor` names the host. Anything else is refused before a request is made, with `GOPOLA_OLLAMA (<address>) is
+not this Mac: session text goes elsewhere only when GOPOLA_OLLAMA_REMOTE=1 is set and the address starts with
+https://` (or `is not an http:// or https:// address`); `embed` and `friction` exit 1 with that text, and `search` and
+`ask` say it once and use words. Every message prints only the scheme, host and port of the address, with `***@` for a
+user name or password, never a path, query or token. Percent-encode credentials in the address (`%2F` for `/`, `%40`
+for `@`): an unescaped `/`, `?` or `#` ends the host there, as in any URL, and an `@` after the host makes the
+address unreadable: gopola refuses it and prints none of it. `GOPOLA_SYSCTL` is `friction`'s: the program that it runs to read the
 Mac's memory pressure (see [`friction`](#friction-local-macos)); when it is set, it is also the pressure source on a
 machine that is not macOS.
 
@@ -884,20 +926,26 @@ Prints the one turn that answers the question and its key sentence, or `not foun
 The first field is the turn's reference (`show` and `timeline` open it). With `--json` the keys are `found`, `ref`,
 `session`, `turn`, `sentence` and `score`; a `not found` has `found: false`, null `ref`, `session`, `turn` and
 `sentence`, and the score of the best hit. The question is every word after `ask`, so it needs no quotes.
+The `ref`, `session` and `sentence` values of `ask --json` already hold written-out text (`\u{1b}` as six characters),
+so `jq -r` prints them safely, while the values of every other `--json` document are the stored text, with hidden
+characters escaped only in the JSON encoding, so `jq -r` prints them raw.
 
 How it chooses:
 
 1. It searches as `search` does (words and meaning together) and keeps the 8 best hits. `--project`, `--since` and
    `--until` narrow that search. **Unlike `search`, `ask` searches all projects unless `--project` is given.** The
    numbers below were measured that way.
-2. The reranker scores each hit against the question. A turn is scored on its prompt and its reply, each cut to the
-   first 600 characters; a commit or a summary is scored on its snippet.
+2. The reranker scores each hit against the question. A turn is scored on its prompt and its closing block (its last
+   text block), each cut to the first 600 characters; a commit or a summary is scored on its snippet. `search`, `show`
+   and the meaning-search vectors read the whole reply (the vectors read its first 4,000 characters). `ask` reads the closing block because the whole reply lowered
+   its scores on the eval set (rule A: right first turn 17 of 60 against 20, the key sentence 9 of 27 against 17 of 29).
 3. When the best-scoring hit is not a turn (a commit, a summary), the answer is `not found`. On the eval set that
    rule left 42 good outcomes minus wrong citations; answering with the best-scoring turn among the hits left 39.
 4. When the turn that may answer scores under 0.99659204, the answer is `not found`. That threshold is the one
    that gave the most good outcomes minus wrong citations on the eval set: a wrong citation costs more than `not found`.
-5. The key sentence is the best-scoring sentence of that turn's whole prompt and reply (the first 300 sentences),
-   any sentence being allowed.
+5. The key sentence is the best-scoring sentence of that turn's whole prompt and closing block (the first 300 sentences; when
+   a turn is longer, the closing block's sentences replace the last ones kept, so the closing block is never dropped),
+   any sentence being allowed. Only the turn that `ask` cites has its sentences scored.
 
 A turn that `ask` prints is always one of the 8 hits. `ask` changes nothing in the index; it logs one `usage` row (the
 command, the question, and whether it found a turn), as `search` does.
@@ -909,8 +957,10 @@ compiles Metal shaders, about 6 s once. With Ollama down, the search says so on 
 `--setup` downloads the model once, from Hugging Face, with the system `/usr/bin/curl` (HTTPS only, at most 5
 redirects, at most the model's size). The URL names one commit of the repository, and gopola checks the finished
 file's size (639,153,184 bytes) and sha256 before it moves the file into place, so a damaged or swapped download
-installs nothing. `--setup` on a model already in place checks it and downloads nothing; `--json` prints
-`model`, `bytes`, `sha256` and `downloaded`.
+installs nothing. `--setup` on a model already in place checks its size and header and its sha256 (about 2 s) and
+downloads nothing when they are right; it then writes `qwen3-reranker-0.6b-q8_0.gguf.checked` beside the model, which
+holds the file's size, mtime and inode. A model whose sha256 is wrong loses any older stamp, and `--setup` downloads it
+again. `--json` prints `model`, `bytes`, `sha256` and `downloaded`.
 
 The model lives beside the database as `qwen3-reranker-0.6b-q8_0.gguf` (`~/.local/share/gopola/` by default), so
 `GOPOLA_DB` moves it with the database. If `--setup` is stopped with Ctrl-C, a partial
@@ -921,10 +971,14 @@ Exit codes: `0` for an answer and for `not found`; `1` when the model is not set
 message says `run gopola ask --setup`), the question has no words or is too long to score, the download fails,
 or the platform is not macOS (`gopola ask needs macOS`); `2` for an unknown flag placed before `ask`, and for
 `--setup` given with question words (`gopola ask what does --setup do`: `--setup` is a gopola flag, so the command is
-refused and nothing downloads). After `ask`, a word that starts with `-` and is not a gopola flag joins the question.
-Before it loads a model file, `ask` checks
-its size and GGUF header, because llama.cpp can abort the process on a damaged header; only `--setup` checks the
-sha256.
+refused and nothing downloads). `ask` takes `--project`, `-p`, `--since`, `--until`, `--json` and `--setup` and refuses
+every other flag after it, `friction`'s and `eval`'s included, with exit 2 and the flag's name (`gopola: ask does not
+take --label; …`). A question word that starts with `-` goes after `--` (`gopola ask -- what does -x do`); `--` ends
+the flags. Before it loads a model file, `ask` checks its size and GGUF header, because llama.cpp can abort the process
+on a damaged header, and the stamp that `--setup` wrote: a missing stamp, or one that no longer matches the file's size,
+mtime or inode, refuses the load with exit 1 and names `gopola ask --setup`. Only `--setup` hashes the file; a load reads
+one small file and does one `stat`. A change in place that keeps the size, mtime and inode is not caught. An install that
+was set up by 0.21.0 has no stamp, so its first `ask` asks for one `gopola ask --setup` (nothing is downloaded).
 
 ### `eval ask` (macOS)
 
@@ -1076,7 +1130,8 @@ records a `friction-failed` row that says so, which `doctor` shows.
 
 Exit codes: `0` for the label forms that worked and for a scoring run that scored; `1` for a refused file, an unknown
 ref or label, two forms at once, no form, and a scoring run that deferred, failed or was skipped. Anything printed from
-transcript text or an Ollama message has control characters written out, so that it cannot move a terminal.
+transcript text or an Ollama message has its control, bidi and invisible characters written out as `\u{…}` (the full
+list is under [Privacy](#privacy)), so that it cannot move a terminal or hide text.
 
 ### `eval friction` (macOS)
 

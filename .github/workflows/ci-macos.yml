@@ -4,8 +4,9 @@
 # locally and pushed (pull requests are rare), so it runs on a push to any branch; run it by hand for anything else.
 # Tests that load the real reranker are #[ignore]d and run by hand on a Mac
 # (`GOPOLA_TEST_RERANKER=<gguf> cargo test --release -- --ignored`).
-# timeout-minutes is about twice the first runs' time: 1 min 41 s and 1 min 48 s, from a cold cache, in the 0.21.0
-# mirror PR (2026-11-18). The job runs only in the public mirror.
+# timeout-minutes is about twice a cold run's time: 1 min 41 s and 1 min 48 s in the 0.21.0 mirror PR (2026-11-18);
+# 0.21.1 added rustls, and its cold run took 3 min 50 s (build 3 min 05 s), so 4 minutes cut the cache save after the
+# tests passed (2026-12-21, PR #10). The job runs only in the public mirror.
 name: ci-macos
 on:
   push:
@@ -22,7 +23,7 @@ jobs:
     # Only the public mirror has a macOS runner; runs in the private repo were never given one.
     if: github.repository == 'cardoskydweller/gopola'
     runs-on: macos-latest
-    timeout-minutes: 4
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

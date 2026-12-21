@@ -7,7 +7,8 @@ use serde_json::Value;
 pub enum Event {
     /// A human prompt: `type == "user"`, string content, not meta.
     Prompt { ts: String, cwd: Option<String>, branch: Option<String>, text: String, entrypoint: Option<String> },
-    /// An assistant record: its last text block (if any), the files it edited or wrote, and what it ran
+    /// An assistant record: every text block of the record, joined by a blank line (if any), the files it edited or
+    /// wrote, and what it ran
     /// (Bash commands, and skills as `Skill <name> <args>`).
     Reply { ts: String, text: Option<String>, files: Vec<String>, tools: Vec<String>, reads: Vec<String>, commands: Vec<String> },
     /// Claude Code's own title for the session (`{"type":"ai-title","aiTitle":"…"}`), written per turn.
@@ -191,7 +192,7 @@ fn parse_event(v: &Value, kind: &str) -> Option<Event> {
         }
         "assistant" => {
             let blocks = v.get("message")?.get("content")?.as_array()?;
-            let mut text = None;
+            let mut texts = Vec::new();
             let mut files = Vec::new();
             let mut tools = Vec::new();
             let mut reads = Vec::new();
@@ -201,7 +202,7 @@ fn parse_event(v: &Value, kind: &str) -> Option<Event> {
                     Some("text") => {
                         if let Some(t) = b.get("text").and_then(Value::as_str) {
                             if !t.trim().is_empty() {
-                                text = Some(strip_private(t));
+                                texts.push(strip_private(t));
                             }
                         }
                     }
@@ -230,6 +231,7 @@ fn parse_event(v: &Value, kind: &str) -> Option<Event> {
                     _ => {}
                 }
             }
+            let text = (!texts.is_empty()).then(|| texts.join("\n\n"));
             Some(Event::Reply { ts, text, files, tools, reads, commands })
         }
         _ => None,
@@ -255,12 +257,79 @@ pub fn clip(text: &str, n: usize) -> String {
     out
 }
 
-/// `s` with every control character and bidi override written as `\u{..}`: a transcript can hold terminal escapes
-/// and text-direction overrides, and printed raw they act on the terminal or disguise what is shown.
-pub fn printable(s: &str) -> String {
-    let bidi = |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    s.chars().map(|c| if c.is_control() || bidi(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+/// A character that can drive a terminal or hide text: a control character, a bidi control, an annotation mark
+/// (U+FFF9–FFFB), or any Default_Ignorable_Code_Point (Unicode 16.0.0, DerivedCoreProperties.txt).
+/// Left as they are: U+FE0E and U+FE0F, which pick an emoji's or a text glyph's form (❤️, keycaps); U+200C and U+200D,
+/// which join emoji sequences (👩‍💻) and shape Persian and Indic words; and the soft hyphen U+00AD, which only marks
+/// where a word may break. These carry data when they come in a run or after a blank (`marked`). The other selectors,
+/// U+FE00–FE0D, are written out wherever they stand: they carry four bits each and only a few glyph variants use them.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
 }
+
+/// `s` with every hidden character written as `\u{..}`: printed raw, it acts on the terminal or disguises what is shown.
+pub fn printable(s: &str) -> String {
+    written_out(s, &[])
+}
+
+/// `printable` for text of several lines: newlines and tabs stay.
+pub fn printable_lines(s: &str) -> String {
+    written_out(s, &['\n', '\t'])
+}
+
+/// `v` as compact JSON in which every hidden character is a `\uXXXX` escape (a surrogate pair above U+FFFF):
+/// serde_json escapes only below U+0020, and a reader that prints the JSON would pass the rest to the terminal.
+/// The document stays valid and decodes to the same strings.
+pub fn json_text(v: &Value) -> String {
+    let mut out = String::new();
+    for (c, written) in marked(&v.to_string()) {
+        if written {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn written_out(s: &str, keep: &[char]) -> String {
+    marked(s).map(|(c, written)| if written && !keep.contains(&c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+}
+
+/// Each character of `s` with whether it is written out: `hidden` ones, and the kept groups where they carry data.
+/// - A joiner (U+200C, U+200D), variation selector (U+FE00–FE0F) or soft hyphen (U+00AD) that directly follows another
+///   of them is written out: one alone shapes text, a run carries hidden data (a bit per joiner, four per selector),
+///   and a soft hyphen between them would otherwise break the run. A joiner right after a selector that was kept
+///   stays, as in real emoji sequences (❤️‍🔥).
+/// - A joiner that directly follows an ASCII character, a whitespace character or U+2800 (a braille blank) is written
+///   out: it means nothing there (an emoji joiner follows an emoji, a Persian non-joiner a Persian letter), and one
+///   after each space would carry a bit per space. The selectors U+FE00–FE0D are `hidden` everywhere; only U+FE0E and
+///   U+FE0F stay (keycaps, text and emoji presentation).
+fn marked(s: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let (mut after_shaping, mut after_kept_selector, mut after_blank) = (false, false, false);
+    s.chars().map(move |c| {
+        let shaping = matches!(c, '\u{ad}' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+        let no_meaning = after_blank && matches!(c, '\u{200c}' | '\u{200d}');
+        let written = hidden(c) || no_meaning || (shaping && after_shaping && !(c == '\u{200d}' && after_kept_selector));
+        (after_shaping, after_kept_selector, after_blank) =
+            (shaping, matches!(c, '\u{fe0e}' | '\u{fe0f}') && !written, c.is_ascii() || c.is_whitespace() || c == '\u{2800}');
+        (c, written)
+    })
+}
+
+/// `println!` for a line that holds stored text (a prompt, a reply, a command, a commit subject, a file's line, a
+/// report): every hidden character written out, newlines and tabs kept.
+macro_rules! say {
+    ($($t:tt)*) => { println!("{}", $crate::transcript::printable_lines(&format!($($t)*))) };
+}
+pub(crate) use say;
 
 /// The largest file a command reads whole: 8 MiB.
 pub const MAX_INPUT_BYTES: u64 = 8 << 20;
@@ -407,6 +476,71 @@ mod tests {
     fn printable_escapes_controls_and_bidi() {
         assert_eq!(printable("a\u{1b}[2Jb\u{202e}c\u{9b}d\te\u{61c}f"), "a\\u{1b}[2Jb\\u{202e}c\\u{9b}d\\u{9}e\\u{61c}f");
         assert_eq!(printable("naïve 🦀"), "naïve 🦀");
+    }
+
+    #[test]
+    fn printable_writes_out_invisible_characters_and_keeps_the_ones_that_shape_text() {
+        assert_eq!(printable("a\u{200b}b\u{e0041}c\u{e0100}d\u{3164}e"), "a\\u{200b}b\\u{e0041}c\\u{e0100}d\\u{3164}e");
+        for added in ['\u{180b}', '\u{180f}', '\u{2065}', '\u{206a}', '\u{fff0}', '\u{1bca0}', '\u{1d173}', '\u{e0080}', '\u{e0fff}'] {
+            assert_eq!(printable(&added.to_string()), added.escape_unicode().to_string());
+        }
+        for kept in ["❤\u{fe0f}", "👩\u{200d}💻", "\u{200c}", "\u{ad}"] {
+            assert_eq!(printable(kept), kept);
+        }
+        assert_eq!(printable_lines("a\n\tb\u{1b}"), "a\n\tb\\u{1b}");
+    }
+
+    #[test]
+    fn a_run_of_joiners_or_selectors_is_written_out_but_real_emoji_sequences_stay() {
+        for kept in ["👨\u{200d}👩\u{200d}👧", "1\u{fe0f}\u{20e3}", "❤\u{fe0f}", "❤\u{fe0f}\u{200d}🔥", "👁\u{fe0f}\u{200d}🗨\u{fe0f}", "🏳\u{fe0f}\u{200d}🌈",
+            "می\u{200c}خواهم", "co\u{ad}operate", "1\u{fe0e}", "\u{fe0f}"] {
+            assert_eq!(printable(kept), kept);
+            assert_eq!(json_text(&serde_json::json!(kept)), serde_json::json!(kept).to_string(), "{kept}");
+        }
+        assert_eq!(printable("a\u{200d}\u{200d}\u{200d}b"), "a\\u{200d}\\u{200d}\\u{200d}b", "after ASCII none stays");
+        assert_eq!(printable("\u{fe0f}\u{fe0f}"), "\u{fe0f}\\u{fe0f}");
+        // U+FE00–FE0D are written out wherever they stand, glyph variants included; U+FE0E and U+FE0F stay.
+        assert_eq!(printable("😀\u{fe00}\u{fe01}\u{fe02}"), "😀\\u{fe00}\\u{fe01}\\u{fe02}");
+        assert_eq!(printable("∩\u{fe00}艹\u{fe00}"), "∩\\u{fe00}艹\\u{fe00}");
+        // A joiner after a selector that was kept stays; one after a selector inside a run does not, so a payload
+        // that alternates the two leaks no more than the real pair.
+        assert_eq!(printable("❤\u{fe0f}\u{200d}\u{fe0f}\u{200d}\u{fe0f}"), "❤\u{fe0f}\u{200d}\\u{fe0f}\\u{200d}\\u{fe0f}");
+        assert_eq!(json_text(&serde_json::json!("a\u{200d}\u{200d}b")), "\"a\\u200d\\u200db\"");
+    }
+
+    /// Hidden data in the kept groups: a soft hyphen between the joiners or selectors of a run, a selector or joiner after
+    /// each ASCII letter, a selector after each Cyrillic letter, and a selector or joiner after each blank (a no-break
+    /// space, a braille blank). Nothing is left raw.
+    #[test]
+    fn soft_hyphens_and_selectors_after_ascii_carry_no_hidden_data() {
+        let invisible = |c: char| matches!(c, '\u{ad}' | '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}');
+        let raw = |s: &str| s.chars().filter(|&c| invisible(c)).count();
+        for text in [
+            "a\u{200c}\u{ad}\u{200d}\u{ad}\u{200c}\u{ad}\u{200d}b",                      // joiners split by soft hyphens
+            "😀\u{fe01}\u{ad}\u{fe02}\u{ad}\u{fe03}\u{ad}\u{fe04}",                      // selectors split by soft hyphens
+            "h\u{fe01}e\u{fe0a}l\u{fe03}l\u{fe0c}o\u{fe05}",                             // a selector after each ASCII letter
+            "h\u{200d}e\u{200c}l\u{200d}l\u{200c}o",                                      // a joiner after each ASCII letter
+            "x\u{a0}\u{fe01}\u{a0}\u{fe0a}\u{a0}\u{fe03}\u{a0}\u{fe0c}",                  // a selector after each no-break space
+            "x\u{2800}\u{fe01}\u{2800}\u{fe0a}\u{2800}\u{fe03}",                          // after each braille blank
+            "п\u{fe01}р\u{fe0a}и\u{fe03}",                                                // after each Cyrillic letter
+            "x\u{a0}\u{200d}\u{a0}\u{200c}\u{a0}\u{200d}",                                // a joiner after each no-break space
+        ] {
+            assert_eq!(raw(&printable(text)), 0, "{text:?}");
+            assert_eq!(raw(&json_text(&serde_json::json!(text))), 0, "{text:?}");
+        }
+        assert_eq!(printable("😀\u{fe01}\u{ad}\u{fe02}"), "😀\\u{fe01}\\u{ad}\\u{fe02}");
+    }
+
+    #[test]
+    fn json_text_escapes_hidden_characters_and_decodes_to_the_same_strings() {
+        let stored = "a\u{7f}b\u{9b}c\u{202e}d\u{e0041}e \"q\" \\ \n 👩\u{200d}💻 é";
+        let v = serde_json::json!({stored: [stored, 1, null]});
+        let text = json_text(&v);
+        let bs = '\\';
+        assert!(!text.chars().any(hidden), "{text}");
+        assert!(text.contains(&format!("a{bs}u007fb{bs}u009bc{bs}u202ed{bs}udb40{bs}udc41e")), "{text}");
+        assert!(text.contains("👩\u{200d}💻 é"), "visible characters stay as they are: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
     }
 
     #[test]

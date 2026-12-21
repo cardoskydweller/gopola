@@ -1,8 +1,8 @@
 //! Questions over the index beyond "recent" and "search": what happened around a hit, what past
 //! sessions did to a file, which tools were used, and what gopola itself should improve next.
 
-use crate::cmds::{Opts, Res, short_id, short_ts};
-use crate::transcript::{clip, first_line};
+use crate::cmds::{Opts, Res, like_prefix, short_id, short_ts};
+use crate::transcript::{clip, first_line, json_text, say};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -18,10 +18,10 @@ pub fn timeline(o: &Opts, r#ref: &str) -> Res {
         let hit: Option<String> = c.query_row(
             "select ref from fts where fts match ?1 and (project = ?2 or ?2 = 'all') and kind in ('prompt','reply') order by rank limit 1",
             params![q, project], |r| r.get(0)).ok();
-        let Some(hit) = hit else { println!("no prompt or reply matches '{ref}' in {project}"); return Ok(()); };
+        let Some(hit) = hit else { say!("no prompt or reply matches '{ref}' in {project}"); return Ok(()); };
         let (sid, n) = hit.split_once(':').ok_or("bad ref")?;
         let n: i64 = n.parse()?;
-        println!("# anchor: {}:{n} for '{ref}'", crate::cmds::short_id(sid));
+        say!("# anchor: {}:{n} for '{ref}'", crate::cmds::short_id(sid));
         crate::db::log_usage(&c, "timeline-query", r#ref, 1);
         return turns_around(&c, o, sid, n, before, after);
     }
@@ -61,50 +61,52 @@ pub fn timeline(o: &Opts, r#ref: &str) -> Res {
     crate::db::log_usage(&c, "timeline", r#ref, rows.len() as i64);
     if o.json {
         let v: Vec<Value> = rows.iter().map(|(i, s, p, n)| json!({"id": i, "started_at": s, "first_prompt": p, "turns": n, "anchor": *i == id})).collect();
-        println!("{}", json!({"project": project, "sessions": v}));
+        println!("{}", json_text(&json!({"project": project, "sessions": v})));
         return Ok(());
     }
-    println!("# {project}: sessions around {}", short_id(&id));
+    say!("# {project}: sessions around {}", short_id(&id));
     for (i, s, p, n) in rows {
         let mark = if i == id { ">" } else { " " };
-        println!("{mark} {}  {}  {:>3} turns  {}", short_ts(&s), short_id(&i), n,
+        say!("{mark} {}  {}  {:>3} turns  {}", short_ts(&s), short_id(&i), n,
             clip(p.as_deref().map(first_line).unwrap_or(""), 80));
     }
     Ok(())
 }
 
 fn turns_around(c: &Connection, o: &Opts, id: &str, n: i64, before: i64, after: i64) -> Res {
-    let rows: Vec<(i64, String, String, Option<String>, String)> = c.prepare(
-        "select n, ts, prompt, reply, coalesce(files, '[]') from turns
+    // n, ts, prompt, reply, files, and the closing line (the last text block).
+    type Row = (i64, String, String, Option<String>, String, Option<String>);
+    let rows: Vec<Row> = c.prepare(
+        "select n, ts, prompt, reply, coalesce(files, '[]'), coalesce(last_text, reply) from turns
          where session_id = ?1 and n between ?2 and ?3 order by n")?
-        .query_map(params![id, n - before, n + after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .query_map(params![id, n - before, n + after], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
         .flatten().collect();
     if rows.is_empty() {
         return Err(format!("no turn {n} in session {}", short_id(id)).into());
     }
     if o.json {
-        let v: Vec<Value> = rows.iter().map(|(k, ts, p, r, f)| json!({"n": k, "ts": ts, "prompt": p, "reply": r,
+        let v: Vec<Value> = rows.iter().map(|(k, ts, p, r, f, _)| json!({"n": k, "ts": ts, "prompt": p, "reply": r,
             "files": serde_json::from_str::<Value>(f).unwrap_or(json!([])), "anchor": *k == n})).collect();
-        println!("{}", json!({"id": id, "turns": v}));
+        println!("{}", json_text(&json!({"id": id, "turns": v})));
         return Ok(());
     }
-    println!("# {}: turns around {n}", short_id(id));
-    for (k, ts, p, r, f) in rows {
+    say!("# {}: turns around {n}", short_id(id));
+    for (k, ts, p, _, f, closing) in rows {
         let mark = if k == n { ">" } else { " " };
-        println!("{mark}{k:>3}  {}  > {}", short_ts(&ts).get(11..).unwrap_or(""), clip(first_line(&p), 100));
+        say!("{mark}{k:>3}  {}  > {}", short_ts(&ts).get(11..).unwrap_or(""), clip(first_line(&p), 100));
         let files: Vec<String> = serde_json::from_str(&f).unwrap_or_default();
         if !files.is_empty() {
             let short: Vec<&str> = files.iter().map(|x| x.rsplit('/').next().unwrap_or(x)).collect();
-            println!("      files: {}", clip(&short.join(", "), 100));
+            say!("      files: {}", clip(&short.join(", "), 100));
         }
-        if let Some(r) = r { println!("      < {}", clip(first_line(&r), 100)); }
+        if let Some(r) = closing { say!("      < {}", clip(first_line(&r), 100)); }
     }
     Ok(())
 }
 
 pub fn resolve_session(c: &Connection, prefix: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let ids: Vec<String> = c.prepare("select id from sessions where id like ?1 order by started_at desc")?
-        .query_map([format!("{prefix}%")], |r| r.get(0))?.flatten().collect();
+    let ids: Vec<String> = c.prepare("select id from sessions where id like ?1 escape '\\' order by started_at desc")?
+        .query_map([like_prefix(prefix)], |r| r.get(0))?.flatten().collect();
     match ids.len() {
         0 => Err(format!("no session starting with '{prefix}'").into()),
         1 => Ok(ids.into_iter().next().unwrap()),
@@ -137,9 +139,9 @@ pub fn file(o: &Opts, path: Option<&str>) -> Res {
         let name = p.rsplit('/').next().unwrap_or(&p);
         let mut lines = vec![format!("gopola: {name} was edited in {} past session(s):", rows.len())];
         for (sid, ts, _n, prompt) in &rows {
-            lines.push(format!("  {} {}  > {}", &ts[..10.min(ts.len())], short_id(sid), clip(first_line(prompt), 90)));
+            lines.push(format!("  {} {}  > {}", ts.chars().take(10).collect::<String>(), short_id(sid), clip(first_line(prompt), 90)));
         }
-        println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": lines.join("\n")}}));
+        println!("{}", json_text(&json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": lines.join("\n")}})));
         return Ok(());
     }
     let Some(p) = path else { return Err("file needs a path".into()) };
@@ -148,17 +150,17 @@ pub fn file(o: &Opts, path: Option<&str>) -> Res {
     crate::db::log_usage(&c, "file", &p, rows.len() as i64);
     if o.json {
         let v: Vec<Value> = rows.iter().map(|(s, ts, n, pr)| json!({"session": s, "ts": ts, "turn": n, "prompt": pr})).collect();
-        println!("{}", json!({"path": p, "edits": v}));
+        println!("{}", json_text(&json!({"path": p, "edits": v})));
         return Ok(());
     }
     if rows.is_empty() {
-        println!("no past session edited {p}");
+        say!("no past session edited {p}");
         return Ok(());
     }
-    println!("# {p}");
+    say!("# {p}");
     for (sid, ts, n, prompt) in rows {
         let mark = crate::cmds::harness_mark(crate::cmds::harness_of(&c, &sid)?.as_deref()).map(|h| format!(" {h}")).unwrap_or_default();
-        println!("{}  {}:{n:<4}{mark} > {}", short_ts(&ts), short_id(&sid), clip(first_line(&prompt), 100));
+        say!("{}  {}:{n:<4}{mark} > {}", short_ts(&ts), short_id(&sid), clip(first_line(&prompt), 100));
     }
     Ok(())
 }
@@ -208,16 +210,16 @@ pub fn tools(o: &Opts) -> Res {
     crate::db::log_usage(&c, "tools", &project, rows.len() as i64);
     if o.json {
         let v: Vec<Value> = rows.iter().map(|(t, n, s)| json!({"tool": t, "calls": n, "sessions": s})).collect();
-        println!("{}", json!({"project": project, "tools": v}));
+        println!("{}", json_text(&json!({"project": project, "tools": v})));
         return Ok(());
     }
     if rows.is_empty() {
-        println!("no tool calls recorded for {project}; run `gopola index --full` once after upgrading");
+        say!("no tool calls recorded for {project}; run `gopola index --full` once after upgrading");
         return Ok(());
     }
-    println!("# {} in {project}: calls  sessions", if o.programs { "programs" } else { "tools" });
+    say!("# {} in {project}: calls  sessions", if o.programs { "programs" } else { "tools" });
     for (t, n, s) in rows {
-        println!("{n:>7}  {s:>4}  {t}");
+        say!("{n:>7}  {s:>4}  {t}");
     }
     Ok(())
 }
@@ -262,13 +264,13 @@ pub fn skills(o: &Opts, names: &[String]) -> Res {
     if o.json {
         let v: Vec<Value> = rows.iter().map(|(n, r)| json!({"skill": n, "calls": r.calls, "sessions": r.sessions.len(), "slash": r.slash,
             "first": day(&r.first), "last": day(&r.last), "projects": r.projects})).collect();
-        println!("{}", json!({"project": project, "skills": v}));
+        println!("{}", json_text(&json!({"project": project, "skills": v})));
         return Ok(());
     }
-    println!("# skills in {project}: skill  calls  sessions  slash  first  last  projects");
+    say!("# skills in {project}: skill  calls  sessions  slash  first  last  projects");
     for (n, r) in &rows {
         let projects: Vec<&str> = r.projects.iter().map(String::as_str).collect();
-        println!("{n:<36} {:>6} {:>8} {:>6}  {:<10}  {:<10}  {}", r.calls, r.sessions.len(), r.slash, day(&r.first), day(&r.last), projects.join(", "));
+        say!("{n:<36} {:>6} {:>8} {:>6}  {:<10}  {:<10}  {}", r.calls, r.sessions.len(), r.slash, day(&r.first), day(&r.last), projects.join(", "));
     }
     Ok(())
 }
@@ -444,8 +446,11 @@ pub fn doctor(o: &Opts) -> Res {
     let open_note = if open_missing > 0 { format!(" ({open_missing} in a session still open; its SessionEnd hook embeds them)") } else { String::new() };
     findings.push(if missing <= 0 { ("ok", format!("meaning search: {have} of {total} turns embedded with {}{open_note}", e.model)) }
         else { ("look", format!("meaning search: {missing} turn(s) have no vector for {}: `gopola embed`{open_note}", e.model)) });
+    if let Ok(Some(host)) = crate::embed::destination(&e.base, e.remote_ok) {
+        findings.push(("look", format!("GOPOLA_OLLAMA is off this Mac: session text goes to {host} over https (GOPOLA_OLLAMA_REMOTE=1)")));
+    }
     findings.push(match e.embed_quick(&["ok".to_string()]) {
-        Ok(_) => ("ok", format!("ollama answers at {} with {}", e.base, e.model)),
+        Ok(_) => ("ok", format!("ollama answers at {} with {}", crate::embed::shown_address(&e.base), e.model)),
         Err(err) => ("fix", err.to_string()),
     });
     findings.push(crate::friction::doctor_line(&c, crate::friction::has_pressure_source())?);
@@ -470,6 +475,16 @@ pub fn doctor(o: &Opts) -> Res {
         params![crate::cmds::LONG_SESSION_TURNS, cutoff], |r| r.get(0))?;
     findings.push(if long == 0 { ("ok", "no long session without a summary in 30 days".into()) }
         else { ("look", format!("{long} long session(s) in 30 days have no summary: `gopola recent` tags them; `gopola summarize <id>`")) });
+    // Failures since the last summary the hook stored: a later success means summarize works again.
+    let failed: Vec<(String, String)> = c.prepare(
+        "select ts, arg from usage where cmd = 'summarize-failed' and ts >= ?1
+           and rowid > coalesce((select max(rowid) from usage where cmd = 'summarize-auto'), 0) order by rowid desc")?
+        .query_map([&cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+    findings.push(match failed.first() {
+        None => ("ok", "summarize --auto: no failed run since its last summary".into()),
+        Some((ts, arg)) => ("fix", format!("summarize --auto failed {} time(s) since its last summary; the last, {}: {arg}",
+            failed.len(), crate::cmds::short_ts(ts))),
+    });
 
     let used: Vec<(String, i64)> = c.prepare(
         "select cmd, count(*) from usage where ts >= ?1 group by cmd order by 2 desc")?
@@ -485,9 +500,9 @@ pub fn doctor(o: &Opts) -> Res {
 
     if o.json {
         let v: Vec<Value> = findings.iter().map(|(k, m)| json!({"level": k, "finding": m})).collect();
-        println!("{}", json!(v));
+        println!("{}", json_text(&json!(v)));
     } else {
-        for (k, m) in &findings { println!("{k:<5} {m}"); }
+        for (k, m) in &findings { say!("{k:<5} {m}"); }
     }
     Ok(())
 }

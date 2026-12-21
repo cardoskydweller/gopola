@@ -10,7 +10,7 @@
 //! copy); its result may name `resumedAgentId` or `revivedAgentId`.
 
 use crate::cmds::{Opts, Res, short_id};
-use crate::transcript::redact_secrets;
+use crate::transcript::{json_text, redact_secrets, say};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -162,13 +162,13 @@ pub fn dispatches(o: &Opts, session: Option<&str>) -> Res {
             "ts": d.ts, "tool": d.tool, "label": d.label, "to": d.to, "recipient_kind": d.kind, "model": d.model,
             "subagent_type": d.agent_type, "background": d.background, "agent": d.agent, "outcome": d.outcome,
             "handback": d.handback.as_ref().map(|(t, st)| json!({"ts": t, "state": st})), "prompt": redact_secrets(&d.prompt)})).collect();
-        println!("{}", json!({"session": id, "transcript": path, "grep": needle, "dispatches": rows}));
+        println!("{}", json_text(&json!({"session": id, "transcript": path, "grep": needle, "dispatches": rows})));
         return Ok(());
     }
     let count = |t: &str| shown.iter().filter(|d| d.tool == t).count();
     let to_agents = shown.iter().filter(|d| d.agent.is_some()).count();
     let back = shown.iter().filter(|d| d.handback.is_some()).count();
-    println!("# dispatches {}{}: {} Agent call(s), {} SendMessage call(s); a hand-back after {back} of the {to_agents} that reached an agent",
+    say!("# dispatches {}{}: {} Agent call(s), {} SendMessage call(s); a hand-back after {back} of the {to_agents} that reached an agent",
         short_id(&id), needle.map(|g| format!(" matching {g:?}")).unwrap_or_default(), count("Agent"), count("SendMessage"));
     for d in shown {
         let mut what: Vec<String> = Vec::new();
@@ -187,12 +187,12 @@ pub fn dispatches(o: &Opts, session: Option<&str>) -> Res {
             (Some(_), None) => "hand-back: none".into(),
             (None, None) => String::new(),
         };
-        println!("\n{}  {}  {:?}  → {target}{extra}  {}  {hb}", when(&d.ts), d.tool, d.label, d.outcome);
+        say!("\n{}  {}  {:?}  → {target}{extra}  {}  {hb}", when(&d.ts), d.tool, d.label, d.outcome);
         let prompt = redact_secrets(&d.prompt);
         let lines: Vec<&str> = prompt.lines().collect();
         let keep = o.head.unwrap_or(lines.len()).min(lines.len());
-        for l in &lines[..keep] { println!("{l}") }
-        if keep < lines.len() { println!("… {} more lines", lines.len() - keep) }
+        for l in &lines[..keep] { say!("{l}") }
+        if keep < lines.len() { say!("… {} more lines", lines.len() - keep) }
     }
     Ok(())
 }

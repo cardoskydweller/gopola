@@ -3,7 +3,7 @@
 //! no system prompt to its transcript; its hooks' context is in `gopola hooks`.
 
 use crate::cmds::{short_id, Opts, Res};
-use crate::transcript::redact_secrets;
+use crate::transcript::{json_text, redact_secrets, say};
 use serde_json::{json, Value};
 use std::io::BufRead;
 
@@ -58,21 +58,21 @@ pub fn context(o: &Opts, session: Option<&str>) -> Res {
         }).collect();
         let mut out = json!({"session": id, "parts": list});
         if grep.is_some() { out["matches"] = json!(total) }
-        println!("{out}");
+        println!("{}", json_text(&out));
         return Ok(());
     }
     let matches = |n: usize| format!("{n} match{}", if n == 1 { "" } else { "es" });
     for p in &parts {
         // `---`, not `#`: the system prompt's own headings start with `#`
-        println!("--- {}  {} {}  {} chars", p.ts, p.kind, p.name, p.text.chars().count());
+        say!("--- {}  {} {}  {} chars", p.ts, p.kind, p.name, p.text.chars().count());
         match grep {
             Some(g) => {
-                println!("  {}", matches(count(p)));
-                for l in p.text.lines().filter(|l| l.contains(g)) { println!("  | {l}") }
+                say!("  {}", matches(count(p)));
+                for l in p.text.lines().filter(|l| l.contains(g)) { say!("  | {l}") }
             }
-            None => println!("{}\n", p.text),
+            None => say!("{}\n", p.text),
         }
     }
-    if let Some(g) = grep { println!("{} for '{g}' in {} parts", matches(total), parts.len()) }
+    if let Some(g) = grep { say!("{} for '{g}' in {} parts", matches(total), parts.len()) }
     Ok(())
 }

@@ -32,6 +32,7 @@ gopola — past Claude Code sessions, from the transcripts; meaning search throu
   gopola archive                          # copy transcripts quiet for an hour into gopola's archive (index does it too)
   gopola recent [--project P|all] [-n 6] [--commits 2] [--lines 30] [--all] [--exclude <session-id>]   # scripted Copilot runs are one folded line; --all lists them; --exclude leaves one session out
   gopola search <query> [--project P|all] [--since D] [--until D] [--kind prompt|reply|command|commit|summary|title|observation] [--order rank|date] [-n 10] [--words | --meaning]
+                                          # a word after -- is a word, even one that starts with -
   gopola ask <question> [--project P] [--since D] [--until D]   # the turn that answers it and its key sentence, or \"not found\"; a local reranker, macOS
   gopola ask --setup                      # download the reranker (639 MB, once)
   gopola eval ask --dir <eval folder>     # score ask on an eval set: right first turn, wrong cites, good outcomes, sentence score, time, memory (macOS)
@@ -72,8 +73,9 @@ gopola's own copies in ~/.local/share/gopola/archive, archive-copilot and archiv
 /// What is actually running. The sha is injected by `install.sh` at build time, so a binary built
 /// from an older checkout says so instead of reporting the repo's current HEAD.
 fn version() -> String {
+    let notice = toolmanifest::notice("gopola", env!("CARGO_PKG_VERSION")).map_or(String::new(), |n| format!(" ({n})"));
     format!(
-        "gopola {} ({}, built {})",
+        "gopola {} ({}, built {}){notice}",
         env!("CARGO_PKG_VERSION"),
         option_env!("GOPOLA_BUILD_SHA").unwrap_or("unknown sha"),
         option_env!("GOPOLA_BUILD_DATE").unwrap_or("unknown date"),
@@ -97,11 +99,13 @@ fn main() {
         no_output: false, agents: false, setup: false, dir: None, session: None, label: None, confirm: None,
         pending: false, import_labels: None };
     let mut positional: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     fn need(it: &mut std::vec::IntoIter<String>, flag: &str) -> String {
         it.next().unwrap_or_else(|| { eprintln!("gopola: {flag} needs a value"); std::process::exit(2) })
     }
     while let Some(a) = it.next() {
+        let before = positional.len();
         match a.as_str() {
             "--json" => o.json = true,
             "--full" => o.full = true,
@@ -149,16 +153,31 @@ fn main() {
             "--no-bumps" => o.no_bumps = true,
             "--ranges" => o.ranges = true,
             "--no-ignore-whitespace" => o.no_ignore_whitespace = true,
-            "-V" | "--version" | "version" => { println!("{}", version()); return; }
-            "-h" | "--help" | "help" => { println!("{USAGE}"); return; }
+            "-V" | "--version" => { println!("{}", version()); return; }
+            "-h" | "--help" => { println!("{USAGE}"); return; }
+            "version" if positional.is_empty() => { println!("{}", version()); return; }
+            "help" if positional.is_empty() => { println!("{USAGE}"); return; }
+            "--" => positional.extend(it.by_ref()),
             s if s.starts_with('-') && positional.is_empty() => {
-                eprintln!("gopola: unknown flag {s}\n{USAGE}");
+                eprintln!("gopola: unknown flag {}\n{USAGE}", crate::transcript::printable(s));
                 std::process::exit(2)
             }
             s => positional.push(s.to_string()),
         }
+        // A flag the parser took leaves `positional` as it was; a word, and the words after `--`, do not.
+        if a.starts_with('-') && a != "--" && positional.len() == before { seen.push(a) }
     }
     let Some(cmd) = positional.first().cloned() else { println!("{USAGE}"); std::process::exit(2) };
+    // search and ask take only the flags they read; a flag that is dropped takes its word, and the next, out of the query.
+    let own: &[&str] = match cmd.as_str() {
+        "search" => &["--project", "-p", "--since", "--until", "--kind", "--order", "-n", "--limit", "--words", "--meaning", "--json"],
+        "ask" => &["--project", "-p", "--since", "--until", "--json", "--setup"],
+        _ => &[],
+    };
+    if matches!(cmd.as_str(), "search" | "ask") && let Some(flag) = seen.iter().find(|f| !own.contains(&f.as_str())) {
+        eprintln!("gopola: {cmd} does not take {flag}; to look for a word that starts with -, put it after `--`");
+        std::process::exit(2)
+    }
     let arg = positional.get(1).cloned();
     let result = match cmd.as_str() {
         "index" => cmds::index(&o),
@@ -226,7 +245,7 @@ fn main() {
         other => Err(format!("unknown command '{other}'\n{USAGE}").into()),
     };
     if let Err(e) = result {
-        eprintln!("gopola: {e}");
+        eprintln!("gopola: {}", crate::transcript::printable_lines(&e.to_string()));
         // Hooks must never block a session: index, and the --hook/--auto forms, always exit 0.
         std::process::exit(if cmd == "index" || ((cmd == "embed" || cmd == "friction") && o.quiet) || o.hook || o.auto { 0 } else { 1 });
     }

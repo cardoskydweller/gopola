@@ -7,6 +7,7 @@
 //! Codex compresses a quiet rollout itself (`<rollout>.zst`, the plain file removed): readers find that before the copy.
 
 use crate::cmds::{Opts, Res};
+use crate::transcript::json_text;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -98,7 +99,7 @@ pub fn sync() -> Synced {
         match copy_one(&f, now) {
             Ok(Some((i, o))) => { s.copied += 1; s.bytes_in += i; s.bytes_out += o; }
             Ok(None) => {}
-            Err(e) => eprintln!("gopola: archive {}: {e}", f.display()),
+            Err(e) => eprintln!("gopola: archive {}: {e}", crate::transcript::printable(&f.display().to_string())),
         }
     }
     s
@@ -200,11 +201,12 @@ pub fn archive_cmd(o: &Opts) -> Res {
     let s = sync();
     let mb = |b: u64| b as f64 / 1e6;
     if o.json {
-        println!("{}", json!({"copied": s.copied, "bytes_in": s.bytes_in, "bytes_out": s.bytes_out, "archive": root(),
-            "archive_copilot": copilot_copies(), "archive_codex": codex_copies()}));
+        println!("{}", json_text(&json!({"copied": s.copied, "bytes_in": s.bytes_in, "bytes_out": s.bytes_out, "archive": root(),
+            "archive_copilot": copilot_copies(), "archive_codex": codex_copies()})));
     } else {
+        let shown = |p: std::path::PathBuf| crate::transcript::printable(&p.display().to_string());
         println!("archived {} file{}: {:.1} MB -> {:.1} MB, in {}, {} and {}", s.copied, if s.copied == 1 { "" } else { "s" },
-            mb(s.bytes_in), mb(s.bytes_out), root().display(), copilot_copies().display(), codex_copies().display());
+            mb(s.bytes_in), mb(s.bytes_out), shown(root()), shown(copilot_copies()), shown(codex_copies()));
     }
     Ok(())
 }

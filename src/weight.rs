@@ -8,6 +8,7 @@
 
 use crate::authored::epoch;
 use crate::cmds::{Opts, Res, short_id, short_ts};
+use crate::transcript::{json_text, say};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
@@ -400,7 +401,8 @@ fn zshguard_rules(s: &str) -> Vec<String> {
                 | "pipestatus" | "list-arg" | "split-arg" | "adb-stdin" | "pipe-filter"
                 | "bg-filter" | "pgrep-wait" | "clean-guard" | "inplace" | "inplace-redirect"
                 | "alt-arg" | "tools-filter" | "switch-track" | "gh-auth-switch" | "gh-wrong-account"
-                | "git-grep-escape") => rule,
+                | "git-grep-escape" | "env-dump" | "pipe-exit" | "destructive" | "log-builtin"
+                | "tilde-equals" | "seat-opt-out") => rule,
             _ => "?",
         }.to_string()
     }).collect()
@@ -641,7 +643,7 @@ fn copilot_weight(o: &Opts, id: &str, path: &str) -> Res {
     let brief_bytes = brief_bytes.unwrap_or(0);
 
     if o.json {
-        println!("{}", json!({
+        println!("{}", json_text(&json!({
             "id": id, "stop_reason": stop, "stop_credits": stop_credits, "wall_ms": all_wall_ms,
             "totals": totals, "segments": segment_json, "calls": calls_json,
             "first_call_input_floor": first_call_input_floor,
@@ -650,14 +652,14 @@ fn copilot_weight(o: &Opts, id: &str, path: &str) -> Res {
                 "by_name": tool_calls, "chained_shell_calls": shell_chains,
                 "refusals": refusals.iter().map(|r| json!({"source": r.source, "command": r.command, "rules": r.rules})).collect::<Vec<_>>()
             }
-        }));
+        })));
         return Ok(());
     }
 
     let start = segments.first().map_or("", |s| s.start_time.as_str());
     let end = segments.last().map_or("", |s| s.stop_time.as_str());
-    println!("# weight {}  Copilot  {} → {}", short_id(id), short_ts(start), short_ts(end));
-    println!("session  {} calls  {:.1} credits  credits/call={:.4}  {} wall  {} stop ({:.1}/{})",
+    say!("# weight {}  Copilot  {} → {}", short_id(id), short_ts(start), short_ts(end));
+    say!("session  {} calls  {:.1} credits  credits/call={:.4}  {} wall  {} stop ({:.1}/{})",
         calls_len, total_credits, totals["credits_per_call"].as_f64().unwrap_or(0.0), dur((all_wall_ms / 1000) as i64), stop, stop_credits,
         segments.last().and_then(|s| s.max_ai_credits).map_or_else(|| "?".into(), |c| c.to_string()));
     for (i, segment) in segments.iter().enumerate() {
@@ -666,30 +668,30 @@ fn copilot_weight(o: &Opts, id: &str, path: &str) -> Res {
         let commits = row["commits"].as_array().map_or_else(|| "unknown".into(), |commits| {
             format!("[{}]", commits.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","))
         });
-        println!("segment {}  cwd={}  root={}  branch={}  head={}  stop-head={}  commits={}",
+        say!("segment {}  cwd={}  root={}  branch={}  head={}  stop-head={}  commits={}",
             i + 1, segment.context.get("cwd").and_then(Value::as_str).unwrap_or("?"),
             segment.context.get("gitRoot").and_then(Value::as_str).unwrap_or("?"),
             segment.context.get("branch").and_then(Value::as_str).unwrap_or("?"),
             segment.context.get("headCommit").and_then(Value::as_str).unwrap_or("?"), row["head_at_stop"].as_str().unwrap_or("unknown"), commits);
-        println!("  model={} effort={} cap={} version={} stop={} ({:.1}/{}) wall={}",
+        say!("  model={} effort={} cap={} version={} stop={} ({:.1}/{}) wall={}",
             segment.selected_model.as_deref().unwrap_or("?"), segment.reasoning_effort.as_deref().unwrap_or("?"),
             segment.max_ai_credits.map_or_else(|| "?".into(), |c| c.to_string()),
             segment.copilot_version.as_deref().unwrap_or("?"), row["stop_reason"].as_str().unwrap_or("killed"),
             row["credits"].as_f64().unwrap_or(0.0), segment.max_ai_credits.map_or_else(|| "?".into(), |c| c.to_string()),
             dur((u("wall_ms") / 1000) as i64));
-        println!("  calls={} credits={:.1} credits/call={:.4} input={} fresh={} cache-read={} cache-write={} output={} api-ms={}",
+        say!("  calls={} credits={:.1} credits/call={:.4} input={} fresh={} cache-read={} cache-write={} output={} api-ms={}",
             u("calls"), row["credits"].as_f64().unwrap_or(0.0), row["credits_per_call"].as_f64().unwrap_or(0.0), u("input"), u("fresh_input"), u("cache_read"),
             u("cache_write"), u("output"), u("api_duration_ms"));
         let split = &row["floor_split"];
         let token = |k: &str| split[k].as_u64().map_or_else(|| "?".into(), |n| n.to_string());
-        println!("  first call input floor={}  shutdown floor split: system={} tool-definitions={} conversation={}",
+        say!("  first call input floor={}  shutdown floor split: system={} tool-definitions={} conversation={}",
             u("first_call_input_floor"), token("system_tokens"), token("tool_definitions_tokens"), token("conversation_tokens"));
     }
-    println!("system prompt={} bytes  first brief={} bytes", system_prompt_bytes, brief_bytes);
+    say!("system prompt={} bytes  first brief={} bytes", system_prompt_bytes, brief_bytes);
     if o.n > 0 {
-        println!("\ncall  model    input fresh cache-read cache-write output credits wall-ms");
+        say!("\ncall  model    input fresh cache-read cache-write output credits wall-ms");
         for c in calls_json.iter().take(o.n) {
-            println!("{:>4}  {:<18} {:>5} {:>5} {:>10} {:>11} {:>6} {:>7.1} {:>7}",
+            say!("{:>4}  {:<18} {:>5} {:>5} {:>10} {:>11} {:>6} {:>7.1} {:>7}",
                 c["number"].as_u64().unwrap_or(0), c["model"].as_str().unwrap_or(""),
                 c["input"].as_u64().unwrap_or(0), c["fresh_input"].as_u64().unwrap_or(0),
                 c["cache_read"].as_u64().unwrap_or(0), c["cache_write"].as_u64().unwrap_or(0),
@@ -697,11 +699,11 @@ fn copilot_weight(o: &Opts, id: &str, path: &str) -> Res {
                 c["wall_ms"].as_u64().unwrap_or(0));
         }
     }
-    println!("\ntool calls");
-    for (name, count) in &tool_calls { println!("  {name:<20} {count}"); }
-    println!("  chained shell calls  {shell_chains}");
+    say!("\ntool calls");
+    for (name, count) in &tool_calls { say!("  {name:<20} {count}"); }
+    say!("  chained shell calls  {shell_chains}");
     for refusal in &refusals {
-        println!("  refusal {}  command={}  rules={}", refusal.source, refusal.command, refusal.rules.join(","));
+        say!("  refusal {}  command={}  rules={}", refusal.source, refusal.command, refusal.rules.join(","));
     }
     Ok(())
 }
@@ -783,68 +785,68 @@ pub fn weight(o: &Opts, arg: &str) -> Res {
             "chain": chain.as_ref().map(|(c, parts)| json!({"id": c, "parts": parts.iter().map(part).collect::<Vec<_>>()})),
         });
         if o.agents { v["agents"] = agents.iter().map(agent_json).collect() }
-        println!("{v}");
+        println!("{}", json_text(&v));
         return Ok(());
     }
 
     let span = format!("{} → {}", short_ts(&w.first_ts), short_ts(&w.last_ts));
-    println!("# weight {}  {}{span}", short_id(&id), if project.is_empty() { String::new() } else { format!("{project}  ") });
+    say!("# weight {}  {}{span}", short_id(&id), if project.is_empty() { String::new() } else { format!("{project}  ") });
     if let Some((c, parts)) = &chain {
         let at = parts.iter().position(|(pid, _)| *pid == id).map_or(String::new(), |i| format!("; the figures after this table are part {}'s", i + 1));
-        println!("chain {}: {} transcripts, a new one at each /clear{at}", short_id(c), parts.len());
-        println!("  part  session   from              to                 calls  first  median     max  compactions");
+        say!("chain {}: {} transcripts, a new one at each /clear{at}", short_id(c), parts.len());
+        say!("  part  session   from              to                 calls  first  median     max  compactions");
         for (i, p) in parts.iter().enumerate() {
             let v = part(p);
             let u = |k: &str| v[k].as_u64().unwrap_or(0);
             let idle = match u("idle_compactions") { 0 => String::new(), k => format!(" ({k} idle)") };
-            println!("  {:>4}  {}  {}  {}  {:>5}  {:>5}  {:>6}  {:>6}  {}{idle}", i + 1, short_id(&p.0), short_ts(&p.1.first_ts),
+            say!("  {:>4}  {}  {}  {}  {:>5}  {:>5}  {:>6}  {:>6}  {}{idle}", i + 1, short_id(&p.0), short_ts(&p.1.first_ts),
                 short_ts(&p.1.last_ts), u("calls"), tok(u("first_context")), tok(u("median")), tok(u("max")), u("compactions"));
         }
         println!();
     }
     let print_agents = || if o.agents {
         // The first call exactly: agent types are compared by it, and they differ by less than 1k.
-        println!("\nagents ({})          calls   first call  median     max  output  type  description", agents.len());
+        say!("\nagents ({})          calls   first call  median     max  output  type  description", agents.len());
         for a in &agents {
             let v = agent_json(a);
             let u = |k: &str| v[k].as_u64().unwrap_or(0);
-            println!("  {:<18} {:>6}  {:>11}  {:>6}  {:>6}  {:>6}  {}  {}", a.0, u("calls"), u("first_context"), tok(u("median")),
+            say!("  {:<18} {:>6}  {:>11}  {:>6}  {:>6}  {:>6}  {}  {}", a.0, u("calls"), u("first_context"), tok(u("median")),
                 tok(u("max")), tok(u("output_tokens")), v["type"].as_str().unwrap_or("?"), v["description"].as_str().unwrap_or(""));
         }
     };
     if sorted.is_empty() {
-        println!("no model calls with usage recorded");
+        say!("no model calls with usage recorded");
         print_agents();
         return Ok(());
     }
-    println!("model calls  {}   context per call: first {}  median {}  p90 {}  max {}   output {}",
+    say!("model calls  {}   context per call: first {}  median {}  p90 {}  max {}   output {}",
         sorted.len(), tok(w.contexts[0]), tok(pct(&sorted, 0.5)), tok(pct(&sorted, 0.9)), tok(*sorted.last().unwrap()), tok(w.output));
     if w.compactions.is_empty() {
-        println!("compactions  none");
+        say!("compactions  none");
     } else {
-        println!("compactions  {} (idle: no record for {} min or more before it)", w.compactions.len(), IDLE_SECS / 60);
-        for c in &w.compactions { println!("  {}", c.line()) }
+        say!("compactions  {} (idle: no record for {} min or more before it)", w.compactions.len(), IDLE_SECS / 60);
+        for c in &w.compactions { say!("  {}", c.line()) }
     }
-    println!("\nwhat started each turn      turns   calls   context processed   its text");
+    say!("\nwhat started each turn      turns   calls   context processed   its text");
     let mut origins: Vec<(&String, &Origin)> = w.origins.iter().collect();
     origins.sort_by_key(|(_, v)| std::cmp::Reverse(v.processed));
     let total: u64 = sorted.iter().sum();
     for (k, v) in origins {
-        println!("  {k:<24} {:>6} {:>7}   {:>8} ({:>2}%)   ~{}", v.turns, v.calls, tok(v.processed),
+        say!("  {k:<24} {:>6} {:>7}   {:>8} ({:>2}%)   ~{}", v.turns, v.calls, tok(v.processed),
             (v.processed * 100).checked_div(total).unwrap_or(0), tok(v.prompt_bytes / 4));
     }
-    println!("\ntool results (≈ bytes/4; images at most {IMAGE_TOKENS_MAX} tokens each)");
+    say!("\ntool results (≈ bytes/4; images at most {IMAGE_TOKENS_MAX} tokens each)");
     let top = if o.n == 0 { 8 } else { o.n };
     for (k, t) in tools.iter().take(top) {
         let img = if t.images > 0 { format!("  + {} image(s)", t.images) } else { String::new() };
-        println!("  {k:<24} {:>5} calls   ~{}{img}", t.calls, tok(t.bytes / 4));
+        say!("  {k:<24} {:>5} calls   ~{}{img}", t.calls, tok(t.bytes / 4));
     }
     if tools.len() > top {
         let rest: u64 = tools.iter().skip(top).map(|(_, t)| t.bytes / 4).sum();
-        println!("  {} more tools             ~{}", tools.len() - top, tok(rest));
+        say!("  {} more tools             ~{}", tools.len() - top, tok(rest));
     }
     let img = if w.prompt_images > 0 { format!("   images in prompts: {}", w.prompt_images) } else { String::new() };
-    println!("\ninjected by hooks  ~{}{img}", tok(w.hook_bytes / 4));
+    say!("\ninjected by hooks  ~{}{img}", tok(w.hook_bytes / 4));
     print_agents();
     Ok(())
 }
