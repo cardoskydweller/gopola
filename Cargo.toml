@@ -1,6 +1,6 @@
 [package]
 name = "gopola"
-version = "0.21.0"
+version = "0.21.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -9,12 +9,16 @@ regex = "1.13.1"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 serde_json = "1.0.151"
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
-ureq = { version = "3.4.2", default-features = false, features = ["json"] }
+toolmanifest = { git = "https://github.com/cardoskydweller/toolmanifest", tag = "v0.4.0", default-features = false }
+ureq = { version = "3.4.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 zstd = "0.14.3"
+
+# `summarize`'s model call puts the child in its own process group and kills the group: that needs libc on every Unix target.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The reranker behind `gopola ask` runs through llama.cpp and Metal: the Linux and musl builds never compile it.
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
 llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }
 
 [dev-dependencies]

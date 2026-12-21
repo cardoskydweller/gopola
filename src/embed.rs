@@ -1,8 +1,11 @@
 //! Meaning search: turn text into vectors through a local Ollama server, and rank by cosine.
 //! gopola's own HTTP calls go only to GOPOLA_OLLAMA (default http://localhost:11434): `/api/embed` for vectors,
 //! `/v1/systemone` for d3's scores in `friction`, and `/api/generate` to free d3's memory; `ask --setup` downloads the
-//! reranker with the system curl.
+//! reranker with the system curl. GOPOLA_OLLAMA is this Mac: an address on another machine is used only when
+//! GOPOLA_OLLAMA_REMOTE=1 is also set and the address starts with https://, and then the connection is checked
+//! against the system's trusted certificates (`destination`).
 
+use crate::transcript::json_text;
 use rusqlite::params;
 use serde_json::{json, Value};
 
@@ -98,11 +101,14 @@ pub enum EmbedError {
     /// Ollama refused this one input (a 4xx other than the missing model, or a `noul` that is not a probability):
     /// the server is fine, and the next input may be answered.
     Rejected(String),
+    /// GOPOLA_OLLAMA names a place that session text may not go to (`destination`); nothing was sent.
+    NotAllowed(String),
 }
 
 impl std::fmt::Display for EmbedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            EmbedError::NotAllowed(m) => f.write_str(m),
             EmbedError::Unreachable(m) => write!(f, "ollama not reachable at {m} (open Ollama.app or run `ollama serve`)"),
             EmbedError::ModelMissing(m) => write!(f, "model {m} is not pulled (ollama pull {m})"),
             EmbedError::Bad(m) => write!(f, "ollama answered unexpectedly: {m}"),
@@ -113,9 +119,67 @@ impl std::fmt::Display for EmbedError {
 
 impl std::error::Error for EmbedError {}
 
+/// Where `base` sends session text: `Ok(None)` for this Mac, `Ok(Some(host))` for an allowed remote, `Err(why)` when
+/// it may not go there. The host is the URL's host as `ureq::http::Uri` reads it, so `http://localhost@evil.example`
+/// is `evil.example`.
+/// - *This Mac* is exactly the host `localhost` (any case), an IPv4 literal in `127.0.0.0/8` or the IPv6 literal `::1`,
+///   over `http://` or `https://`. Short forms (`127.1`, `0x7f000001`) are not read as addresses.
+/// - *A name that resolves to loopback* (an `/etc/hosts` alias, `127.0.0.1.nip.io`) is remote: gopola does not resolve
+///   names, ureq resolves at connect time, so an answer checked now could differ from the address connected to, and
+///   apart from `localhost` (reserved for this) a name's answer is not this Mac's to promise.
+/// - *Remote* (any other host) is allowed only with `remote_ok` (GOPOLA_OLLAMA_REMOTE=1) and an `https://` address.
+pub fn destination(base: &str, remote_ok: bool) -> Result<Option<String>, String> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let shown = shown_address(base);
+    let parsed = readable(base).and_then(|u| {
+        let https = match u.scheme_str()? {
+            s if s.eq_ignore_ascii_case("https") => true,
+            s if s.eq_ignore_ascii_case("http") => false,
+            _ => return None,
+        };
+        Some((u.host()?.to_string(), https))
+    });
+    let Some((host, https)) = parsed else {
+        return Err(format!("GOPOLA_OLLAMA ({shown}) is not an http:// or https:// address"));
+    };
+    let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).and_then(|h| h.parse::<Ipv6Addr>().ok());
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_loopback()) || v6.is_some_and(|a| a.is_loopback()) {
+        return Ok(None);
+    }
+    if remote_ok && https {
+        return Ok(Some(host));
+    }
+    Err(format!("GOPOLA_OLLAMA ({shown}) is not this Mac: session text goes elsewhere only when GOPOLA_OLLAMA_REMOTE=1 is set and the address starts with https://"))
+}
+
+/// `base` as `ureq::http::Uri` reads it, unless an `@` follows the authority. No Ollama address has one there, and a
+/// token that holds a `/` or `?` before its `@` (`https://TOKEN/rest@host`) would be read as the host `TOKEN`: printed,
+/// and with the remote opt-in sent to DNS.
+fn readable(base: &str) -> Option<ureq::http::Uri> {
+    let u = base.parse::<ureq::http::Uri>().ok()?;
+    let after_authority = base.split_once("//")?.1.get(u.authority()?.as_str().len()..)?;
+    (!after_authority.contains('@')).then_some(u)
+}
+
+/// `base` as it may be printed, built only from what `ureq::http::Uri` parsed out of it: scheme, host and port, with
+/// `***@` before the host when the address held userinfo. No path, query or fragment (any of them can hold a token), and
+/// an address that does not parse as scheme and host, or holds an `@` after its authority (`readable`), prints a fixed
+/// text, no part of the input. Every message that names the address goes through this.
+pub fn shown_address(base: &str) -> String {
+    let shown = readable(base).and_then(|u| {
+        let (scheme, host) = (u.scheme_str()?, u.host()?);
+        let userinfo = if u.authority()?.as_str().contains('@') { "***@" } else { "" };
+        let port = u.port_u16().map_or(String::new(), |p| format!(":{p}"));
+        Some(format!("{scheme}://{userinfo}{host}{port}"))
+    });
+    crate::transcript::printable(&shown.unwrap_or_else(|| "(an address gopola cannot read)".into()))
+}
+
 pub struct Embedder {
     pub base: String,
     pub model: String,
+    /// GOPOLA_OLLAMA_REMOTE=1: an https:// address off this Mac may be used (`destination`).
+    pub remote_ok: bool,
     agent: ureq::Agent,
 }
 
@@ -130,9 +194,19 @@ impl Embedder {
             // (ureq reads ALL_PROXY/HTTPS_PROXY/HTTP_PROXY with no loopback exemption), not after a redirect.
             .proxy(None)
             .max_redirects(0)
+            // An https remote is checked against the system's trusted certificates, so a certificate that the owner
+            // or their company has added to the system is honoured.
+            .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
             .build()
             .into();
-        Embedder { base: base.trim_end_matches('/').to_string(), model, agent }
+        let remote_ok = std::env::var("GOPOLA_OLLAMA_REMOTE").as_deref() == Ok("1");
+        Embedder { base: base.trim_end_matches('/').to_string(), model, remote_ok, agent }
+    }
+
+    /// `{base}{path}`, only when `destination` allows `base`: the one place that a request's address is made.
+    fn url(&self, path: &str) -> Result<String, EmbedError> {
+        destination(&self.base, self.remote_ok).map_err(EmbedError::NotAllowed)?;
+        Ok(format!("{}{path}", self.base))
     }
 
     /// A failed request, by what failed: refused, a connect/resolve timeout or no such host means nothing answered;
@@ -143,7 +217,7 @@ impl Embedder {
         // server is answering is a slow server, which must not be told to run `ollama serve` (R7a).
         let no_answer = matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) | ureq::Error::HostNotFound);
         if refused || no_answer {
-            EmbedError::Unreachable(format!("{}: {e}", self.base))
+            EmbedError::Unreachable(format!("{}: {e}", shown_address(&self.base)))
         } else if matches!(e, ureq::Error::Timeout(_)) {
             EmbedError::Bad(format!("{at}: ollama answered too slowly ({e})"))
         } else {
@@ -165,39 +239,42 @@ impl Embedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/api/embed", self.base);
+        let url = self.url("/api/embed")?;
+        let shown = format!("{}/api/embed", shown_address(&self.base));
         let mut r = self.agent.post(&url).config().timeout_global(Some(timeout)).build()
             .send_json(json!({"model": self.model, "input": texts, "truncate": true, "keep_alive": KEEP_ALIVE}))
-            .map_err(|e| self.failed(&url, e))?;
+            .map_err(|e| self.failed(&shown, e))?;
         let status = r.status().as_u16();
-        let v: Value = r.body_mut().read_json().map_err(|e| self.failed(&format!("{url}: status {status}"), e))?;
+        let v: Value = r.body_mut().read_json().map_err(|e| self.failed(&format!("{shown}: status {status}"), e))?;
         let err = v["error"].as_str().unwrap_or("");
         if status == 404 && err.contains("not found") {
             return Err(EmbedError::ModelMissing(self.model.clone()));
         }
         if status != 200 {
-            return Err(EmbedError::Bad(format!("{url}: status {status}: {err}")));
+            return Err(EmbedError::Bad(format!("{shown}: status {status}: {err}")));
         }
-        let rows = v["embeddings"].as_array().ok_or_else(|| EmbedError::Bad(format!("{url}: no `embeddings`")))?;
+        let rows = v["embeddings"].as_array().ok_or_else(|| EmbedError::Bad(format!("{shown}: no `embeddings`")))?;
         if rows.len() != texts.len() {
-            return Err(EmbedError::Bad(format!("{url}: {} embeddings for {} inputs", rows.len(), texts.len())));
+            return Err(EmbedError::Bad(format!("{shown}: {} embeddings for {} inputs", rows.len(), texts.len())));
         }
         rows.iter().map(|row| {
-            let mut x: Vec<f32> = row.as_array().ok_or_else(|| EmbedError::Bad(format!("{url}: a row is not a list")))?
+            let mut x: Vec<f32> = row.as_array().ok_or_else(|| EmbedError::Bad(format!("{shown}: a row is not a list")))?
                 .iter().map(|n| n.as_f64().unwrap_or(0.0) as f32).collect();
             normalize(&mut x);
             Ok(x)
         }).collect()
     }
 
-    /// POST `body` to `{base}{path}`: the url (for messages), the status and the JSON answer, whatever the status.
+    /// POST `body` to `{base}{path}`: the address as `shown_address` prints it (for messages), the status and the JSON
+    /// answer, whatever the status.
     fn post_json(&self, path: &str, body: Value, timeout: std::time::Duration) -> Result<(String, u16, Value), EmbedError> {
-        let url = format!("{}{path}", self.base);
+        let url = self.url(path)?;
+        let shown = format!("{}{path}", shown_address(&self.base));
         let mut r = self.agent.post(&url).config().timeout_global(Some(timeout)).build()
-            .send_json(body).map_err(|e| self.failed(&url, e))?;
+            .send_json(body).map_err(|e| self.failed(&shown, e))?;
         let status = r.status().as_u16();
-        let v: Value = r.body_mut().read_json().map_err(|e| self.failed(&format!("{url}: status {status}"), e))?;
-        Ok((url, status, v))
+        let v: Value = r.body_mut().read_json().map_err(|e| self.failed(&format!("{shown}: status {status}"), e))?;
+        Ok((shown, status, v))
     }
 
     /// d3's probability, in [0, 1], that `state` answers `question` yes (a `noul` question). d3 stays loaded
@@ -289,9 +366,9 @@ pub fn embed_cmd(o: &crate::cmds::Opts) -> crate::cmds::Res {
         return Ok(());
     }
     if o.json {
-        println!("{}", json!({"embedded": done, "left": left, "model": e.model, "seconds": secs}));
+        println!("{}", json_text(&json!({"embedded": done, "left": left, "model": e.model, "seconds": secs})));
     } else {
-        println!("embedded {done} turns in {secs:.1} s with {}; {left} left", e.model);
+        println!("embedded {done} turns in {secs:.1} s with {}; {left} left", crate::transcript::printable(&e.model));
     }
     Ok(())
 }
@@ -558,5 +635,66 @@ mod tests {
         let (e, seen) = one_shot("500 Internal Server Error", r#"{"error":"boom"}"#);
         assert!(matches!(e.unload(D3), Err(EmbedError::Bad(m)) if m.contains("status 500: boom")));
         seen.join().unwrap();
+    }
+
+    #[test]
+    fn the_agent_checks_a_remote_certificate_against_the_system_store() {
+        let e = Embedder::from_env();
+        let tls = e.agent.config().tls_config();
+        assert!(!tls.disable_verification(), "certificate verification is on");
+        assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::PlatformVerifier), "{:?}", tls.root_certs());
+    }
+
+    #[test]
+    fn shown_address_never_carries_a_credential() {
+        assert_eq!(shown_address("https://user:secret@host:8443/p?token=secret#f"), "https://***@host:8443");
+        assert_eq!(shown_address("http://127.0.0.1:11434"), "http://127.0.0.1:11434");
+        assert_eq!(shown_address("http://127.0.0.1:9/?a=x&token=QSECRET"), "http://127.0.0.1:9");
+        assert_eq!(shown_address("not a url"), "(an address gopola cannot read)");
+        // An `@` after the authority: the parser reads the token before the `/` as the host, so the address is unreadable.
+        for addr in ["http://TOKEN/x@127.0.0.1:9", "https://TOKENABC/rest@host.example", "http://127.0.0.1:9/?a=x@y"] {
+            assert_eq!(shown_address(addr), "(an address gopola cannot read)", "{addr}");
+        }
+        for addr in ["http://user:abc/def@127.0.0.1:9", "http://user:ab?cd@127.0.0.1:9", "http://user:ab#cd@127.0.0.1:9"] {
+            let shown = shown_address(addr);
+            // Whatever the parser makes of these, only its scheme, host and port can print, never the token.
+            assert!(!["abc", "def", "cd"].iter().any(|h| shown.contains(h)), "{addr}: {shown}");
+        }
+        for addr in ["http://a@b@c:secret@d", "user:secret@host"] {
+            let shown = shown_address(addr);
+            assert!(!shown.contains("secret"), "{addr}: {shown}");
+        }
+    }
+
+    #[test]
+    fn destination_keeps_text_on_this_mac_unless_an_https_remote_is_opted_into() {
+        let local = |b: &str| assert_eq!(destination(b, false), Ok(None), "{b}");
+        for b in ["http://localhost:11434", "HTTP://LOCALHOST:11434", "https://localhost", "http://127.0.0.1:9", "http://127.8.9.10", "http://[::1]:11434"] {
+            local(b);
+        }
+        assert_eq!(destination("https://ollama.example:443", true), Ok(Some("ollama.example".into())), "https remote, opted in");
+        let refused = |b: &str, remote_ok: bool| {
+            let e = destination(b, remote_ok).unwrap_err();
+            assert!(e.contains("GOPOLA_OLLAMA_REMOTE=1") && e.contains("https://"), "{b} {remote_ok}: {e}");
+        };
+        refused("https://ollama.example", false);           // https, not opted in
+        refused("http://ollama.example:11434", true);       // opted in, not https
+        refused("http://localhost@ollama.example", true);   // the host is after the @
+        refused("https://127.0.0.1.nip.io", false);         // a name that resolves to loopback is remote
+        refused("http://127.1:11434", false);               // a short form is not an address
+        refused("http://127.0.0.1.evil.com", false);        // a name that starts like an address
+        refused("http://[::ffff:7f00:1]", false);           // an IPv4-mapped IPv6 literal is not `::1`
+        refused("http://2130706433", false);                // a decimal IPv4 is not an address
+        refused("http://localhost.", false);                // a trailing dot is another name
+        refused("http://localhost@evil.example", false);    // the host is after the @
+        let malformed = |b: &str| {
+            let e = destination(b, true).unwrap_err();
+            assert!(e.contains("is not an http:// or https:// address") && !e.contains("TOKEN"), "{b}: {e}");
+        };
+        malformed("localhost:11434");                       // no scheme
+        malformed("ftp://localhost");                       // another scheme
+        malformed("");
+        malformed("http://TOKEN/x@127.0.0.1:9");            // an `@` after the authority: TOKEN would be the host
+        malformed("https://TOKENABC/rest@host.example");    // ... and, opted in, a name for DNS
     }
 }

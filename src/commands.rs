@@ -7,7 +7,7 @@
 //! the whole output when the content is only a preview. The tool is `Bash`, or `bash` (15 calls, all in subagents).
 
 use crate::cmds::{Opts, Res, short_id};
-use crate::transcript::redact_secrets;
+use crate::transcript::{json_text, redact_secrets, say};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -153,21 +153,21 @@ pub fn commands(o: &Opts, session: Option<&str>) -> Res {
             if !o.no_output { v["output"] = json!(redact_secrets(&k.output)) }
             v
         }).collect();
-        println!("{}", json!({"scope": scope, "grep": needle, "sessions_read": rows.len(), "commands": list}));
+        println!("{}", json_text(&json!({"scope": scope, "grep": needle, "sessions_read": rows.len(), "commands": list})));
         return Ok(());
     }
     let agents = calls.iter().filter(|k| k.agent.is_some()).count();
-    println!("# commands {scope}{}: {} Bash call(s), {agents} of them by subagents; {} session(s) read",
+    say!("# commands {scope}{}: {} Bash call(s), {agents} of them by subagents; {} session(s) read",
         needle.map(|g| format!(" matching {g:?}")).unwrap_or_default(), calls.len(), rows.len());
     for k in &calls {
         let source = k.agent.as_deref().map_or("session".to_string(), |a| format!("agent {a}"));
         let result = k.result_ts.as_deref().map(|t| format!("  → {}", when(t).get(11..).unwrap_or(""))).unwrap_or_default();
-        println!("\n{}  {}  {source}  {}{result}\n$ {}", when(&k.ts), short_id(&k.session), k.status, redact_secrets(&k.command));
+        say!("\n{}  {}  {source}  {}{result}\n$ {}", when(&k.ts), short_id(&k.session), k.status, redact_secrets(&k.command));
         if o.no_output { continue }
         let output = redact_secrets(&k.output);
         let lines: Vec<&str> = output.lines().collect();
         let keep = o.head.unwrap_or(lines.len()).min(lines.len());
-        for l in &lines[..keep] { println!("{l}") }
+        for l in &lines[..keep] { say!("{l}") }
         if keep < lines.len() { println!("… {} more lines", lines.len() - keep) }
     }
     Ok(())

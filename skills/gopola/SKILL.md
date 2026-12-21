@@ -60,8 +60,8 @@ exports the transcript to a `transcript/<job>` branch (gopola's README, "Cloud s
 keep-alive?"). It prints the turn and its key sentence, or `not found`. It sends the question to the local Ollama for the meaning half of the search, and nothing leaves the
 Mac. A `not found` means
 that no turn scored high enough, so it is not proof that nothing was said: try `search` with other words. Use `search`
-when you want every hit, a date order, a kind, or an exact term. If `ask` says to run `ask --setup`, run it once; it
-downloads 639 MB.
+when you want every hit, a date order, a kind, or an exact term. If `ask` says to run `ask --setup`, run it once; on a first
+install it downloads 639 MB, and on an update it only checks the model that is there (about 2 s).
 
 **Use `friction` for "which of my prompts were me correcting a session"**, instead of reading transcripts. It scores
 each prompt you typed with d3 through the local Ollama, and with a classifier once confirmed labels exist (at least one of each class: a correction and a prompt that was not

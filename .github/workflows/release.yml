@@ -16,6 +16,8 @@ env:
 
 jobs:
   build:
+    # Only the public mirror releases; a tag in the private workspace (toolship 0.21.0 tags every publish) builds nothing.
+    if: github.repository == 'cardoskydweller/gopola'
     strategy:
       matrix:
         include:

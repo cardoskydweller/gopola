@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 
 pub fn db_path() -> PathBuf {
     if let Ok(p) = std::env::var("GOPOLA_DB") {
@@ -129,6 +129,14 @@ fn migrate(c: &Connection) -> rusqlite::Result<()> {
              update sessions set bytes_indexed = 0, resume_offset = 0, resume_turn = 1;",
         )?;
     }
+    if !tcols.iter().any(|n| n == "last_text") {
+        // Before schema 11 a turn kept only its last text block. Rewind every session so the next `index` reads each
+        // transcript once from the start and keeps every block; summaries, commits, labels, scores and vectors stay.
+        c.execute_batch(
+            "alter table turns add column last_text text;
+             update sessions set bytes_indexed = 0, resume_offset = 0, resume_turn = 1;",
+        )?;
+    }
     // Older databases have FTS rows without the rowid map: build it once (an unindexed scan, one time).
     let (nfts, nref): (i64, i64) = c.query_row(
         "select (select count(*) from fts), (select count(*) from fts_ref)", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -171,14 +179,20 @@ pub fn fts_delete(c: &Connection, kind: &str, r#ref: &str) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Remove rows of the given kinds whose ref matches `ref_like` and is at least `ref_min`.
-pub fn fts_delete_like(c: &Connection, kinds: &[&str], ref_like: &str, ref_min: &str) -> rusqlite::Result<()> {
+/// Remove the rows of the given kinds that belong to session `id` from turn `from_n` on. A ref is `<id>:<n:08>`, so
+/// the session's rows are the range from `<id>:<from_n:08>` up to `<id>;` (';' follows ':'). A range, not a `like`:
+/// an id is a file name and may hold `%` or `_`. The range also holds the refs of a session whose id starts `<id>:`
+/// (an id is a file name and may hold `:`), but those are longer, so the length of a ref picks out this session's.
+pub fn fts_delete_session_from(c: &Connection, kinds: &[&str], id: &str, from_n: i64) -> rusqlite::Result<()> {
+    let (min, end) = (format!("{id}:{from_n:08}"), format!("{id};"));
     for kind in kinds {
         c.execute(
-            "delete from fts where rowid in (select rid from fts_ref where kind = ?1 and ref like ?2 and ref >= ?3)",
-            rusqlite::params![kind, ref_like, ref_min],
+            "delete from fts where rowid in
+               (select rid from fts_ref where kind = ?1 and ref >= ?2 and ref < ?3 and length(ref) = length(?2))",
+            rusqlite::params![kind, min, end],
         )?;
-        c.execute("delete from fts_ref where kind = ?1 and ref like ?2 and ref >= ?3", rusqlite::params![kind, ref_like, ref_min])?;
+        c.execute("delete from fts_ref where kind = ?1 and ref >= ?2 and ref < ?3 and length(ref) = length(?2)",
+            rusqlite::params![kind, min, end])?;
     }
     Ok(())
 }

@@ -254,7 +254,7 @@ pub fn run(c: &mut Connection, full: bool) -> Result<Report, Box<dyn std::error:
                 report.lines_skipped += skipped;
             }
             Ok(None) => {}
-            Err(e) => eprintln!("gopola: {}: {e}", path.display()),
+            Err(e) => eprintln!("gopola: {}: {e}", crate::transcript::printable(&path.display().to_string())),
         }
     };
     for (dir, launch_dir) in dirs {
@@ -310,6 +310,8 @@ struct OpenTurn {
     ts: String,
     prompt: String,
     reply: Option<String>,
+    /// The last record's text: the turn's closing line, which `reply` (every block) ends with.
+    last_text: Option<String>,
     files: Vec<String>,
     reads: Vec<String>,
     tools: std::collections::BTreeMap<String, i64>,
@@ -388,7 +390,7 @@ fn index_file(
     let tx = c.transaction()?;
     tx.execute("delete from turns where session_id = ?1 and n >= ?2", params![id, n])?;
     tx.execute("delete from turn_files where session_id = ?1 and n >= ?2", params![id, n])?;
-    crate::db::fts_delete_like(&tx, &["prompt", "reply", "command"], &format!("{id}:%"), &format!("{id}:{n:08}"))?;
+    crate::db::fts_delete_session_from(&tx, &["prompt", "reply", "command"], id, n)?;
 
     if sdk_session {
         // excluded project: nothing is read; the row below marks the file as seen
@@ -451,7 +453,7 @@ fn index_file(
                 resume_offset = line_start;
                 resume_turn = n;
                 open = Some(OpenTurn {
-                    n, ts, prompt: text, reply: None, files: Vec::new(), reads: Vec::new(), tools: Default::default(),
+                    n, ts, prompt: text, reply: None, last_text: None, files: Vec::new(), reads: Vec::new(), tools: Default::default(),
                     commands: Vec::new(),
                 });
                 n += 1;
@@ -465,8 +467,9 @@ fn index_file(
             Event::Reply { ts, text, files, tools, reads, commands } => {
                 last_ts = Some(ts);
                 if let Some(t) = open.as_mut() {
-                    if text.is_some() {
-                        t.reply = text;
+                    if let Some(x) = text {
+                        t.reply = Some(match t.reply.take() { Some(r) => format!("{r}\n\n{x}"), None => x.clone() });
+                        t.last_text = Some(x);
                     }
                     for f in reads {
                         if !t.reads.contains(&f) {
@@ -512,7 +515,7 @@ fn index_file(
         // Turns an earlier pass wrote go too: the session is indexed as nothing.
         tx.execute("delete from turns where session_id = ?1", [id])?;
         tx.execute("delete from turn_files where session_id = ?1", [id])?;
-        crate::db::fts_delete_like(&tx, &["prompt", "reply", "command"], &format!("{id}:%"), "")?;
+        crate::db::fts_delete_session_from(&tx, &["prompt", "reply", "command"], id, 0)?;
         crate::db::fts_delete(&tx, "title", id)?;
         tx.execute(
             "insert or replace into sessions (id, project, launch_dir, prompt_count, bytes_indexed, path, harness, harness_version)
@@ -575,9 +578,9 @@ fn write_turn(tx: &Connection, id: &str, project: &str, t: &OpenTurn) -> rusqlit
     let tools = serde_json::to_string(&t.tools).unwrap_or_else(|_| "{}".into());
     let commands = serde_json::to_string(&t.commands).unwrap_or_else(|_| "[]".into());
     tx.execute(
-        "insert or replace into turns (session_id, n, ts, prompt, reply, files, tools, commands)
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![id, t.n, t.ts, t.prompt, t.reply, files, tools, commands],
+        "insert or replace into turns (session_id, n, ts, prompt, reply, files, tools, commands, last_text)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![id, t.n, t.ts, t.prompt, t.reply, files, tools, commands, t.last_text],
     )?;
     for f in &t.files {
         tx.execute("insert or replace into turn_files (session_id, n, path, kind) values (?1, ?2, ?3, 'edit')", params![id, t.n, f])?;

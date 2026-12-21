@@ -5,7 +5,7 @@
 use crate::cmds::{Opts, Res, now_iso, short_id, short_ts};
 use crate::embed::{BATCH, EmbedError, Embedder, from_blob, text_hash, to_blob};
 use crate::insight::secs_ago;
-use crate::transcript::{MAX_INPUT_BYTES, clip, first_line, printable, read_capped};
+use crate::transcript::{MAX_INPUT_BYTES, clip, first_line, json_text, printable, read_capped, say};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -128,7 +128,7 @@ fn import_labels(c: &mut Connection, o: &Opts, path: &str) -> Res {
     }
     tx.commit()?;
     if o.json {
-        println!("{}", json!({"imported": rows.len()}));
+        println!("{}", json_text(&json!({"imported": rows.len()})));
     } else {
         println!("imported {} labels", rows.len());
     }
@@ -152,11 +152,11 @@ fn label_one(c: &mut Connection, o: &Opts, r: &str, label: &str) -> Res {
     tx.commit()?;
     let r = ref_text(&id, n);
     if o.json {
-        println!("{}", json!({"ref": r, "session_id": id, "n": n, "label": stored, "confirmed": confirmed}));
+        println!("{}", json_text(&json!({"ref": r, "session_id": id, "n": n, "label": stored, "confirmed": confirmed})));
     } else if stored != label {
-        println!("kept the confirmed label {stored} for {r}");
+        say!("kept the confirmed label {stored} for {r}");
     } else {
-        println!("labelled {r} {label}");
+        say!("labelled {r} {label}");
     }
     Ok(())
 }
@@ -176,9 +176,9 @@ fn confirm(c: &Connection, o: &Opts, r: &str, label: Option<&str>) -> Res {
         return Err(format!("no label for {r}: record one with --label first").into());
     }
     if o.json {
-        println!("{}", json!({"ref": r, "session_id": id, "n": n, "confirmed": true}));
+        println!("{}", json_text(&json!({"ref": r, "session_id": id, "n": n, "confirmed": true})));
     } else {
-        println!("confirmed {r}");
+        say!("confirmed {r}");
     }
     Ok(())
 }
@@ -198,10 +198,10 @@ fn pending(c: &Connection, o: &Opts) -> Res {
         let v: Vec<Value> = rows.iter().map(|(id, n, label, source, ts, p)| {
             json!({"ref": ref_text(id, *n), "session_id": id, "n": n, "label": label, "source": source, "ts": ts, "prompt": line(p)})
         }).collect();
-        println!("{}", json!({"pending": v}));
+        println!("{}", json_text(&json!({"pending": v})));
     } else {
         for (id, n, label, _, _, p) in &rows {
-            println!("{}  {label}  {}", ref_text(id, *n), printable(&line(p)));
+            say!("{}  {label}  {}", ref_text(id, *n), printable(&line(p)));
         }
     }
     Ok(())
@@ -781,12 +781,12 @@ fn list(c: &Connection, o: &Opts, e: &Embedder, scope: &Scope, out: &Outcome) ->
                    "prompt": clip(first_line(&p.prompt), 100), "d3": d3, "classifier": clf, "rank": rank,
                    "label": mark.map(|m| &m.0), "confirmed": mark.map(|m| m.1)})
         }).collect();
-        println!("{}", json!({"outcome": kind, "detail": detail, "scored": count, "classifier_labels": trained, "prompts": prompts}));
+        println!("{}", json_text(&json!({"outcome": kind, "detail": detail, "scored": count, "classifier_labels": trained, "prompts": prompts})));
     } else {
         for (rank, d3, clf, p) in &rows {
             let clf = clf.map_or("  - ".to_string(), |v| format!("{v:.2}"));
             let tag = marks.get(&(p.session_id.clone(), p.n)).map_or(String::new(), |(label, confirmed)| format!("  [{label} {}]", if *confirmed { "✓" } else { "?" }));
-            println!("{rank:.2}  d3 {d3:.2}  clf {clf}  {:<12} {}  {}  {}{tag}", ref_text(&p.session_id, p.n), printable(&p.project), short_ts(&p.ts),
+            say!("{rank:.2}  d3 {d3:.2}  clf {clf}  {:<12} {}  {}  {}{tag}", ref_text(&p.session_id, p.n), printable(&p.project), short_ts(&p.ts),
                 printable(&clip(first_line(&p.prompt), 100)));
         }
         println!("{}", if model.is_some() { format!("classifier: trained on {trained} confirmed labels") } else { "classifier: off (no confirmed labels of both kinds; d3 alone)".to_string() });
@@ -951,8 +951,8 @@ pub fn eval(o: &Opts, dir: &Path) -> Res {
             _ => Value::Null,
         };
         let methods: serde_json::Map<String, Value> = methods.iter().map(|(_, key, m)| (key.to_string(), method_json(m, corrections))).collect();
-        println!("{}", json!({"prompts": rows.len(), "committed": committed, "corrections": corrections, "borderline": "counted negative",
-            "methods": methods, "committed_ap": committed_ap, "done_line": {"fr3_ap_at_least": DONE_AP, "pass": pass}}));
+        println!("{}", json_text(&json!({"prompts": rows.len(), "committed": committed, "corrections": corrections, "borderline": "counted negative",
+            "methods": methods, "committed_ap": committed_ap, "done_line": {"fr3_ap_at_least": DONE_AP, "pass": pass}})));
         return Ok(());
     }
     println!("friction eval: {} prompts ({committed} committed), {corrections} corrections; borderline counted negative", rows.len());
