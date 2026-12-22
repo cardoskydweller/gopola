@@ -84,7 +84,15 @@ impl FakeOllama {
     }
 
     pub fn start_rude(dim: usize, known_model: &str, rude: Rude) -> FakeOllama {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        FakeOllama::listen(TcpListener::bind("127.0.0.1:0").unwrap(), dim, known_model, rude)
+    }
+
+    /// A polite fake at `addr` (`127.0.0.1:<port>`), for a test that decides the address before the run starts.
+    pub fn start_at(addr: &str, dim: usize, known_model: &str) -> FakeOllama {
+        FakeOllama::listen(TcpListener::bind(addr).unwrap(), dim, known_model, Rude::Polite)
+    }
+
+    fn listen(listener: TcpListener, dim: usize, known_model: &str, rude: Rude) -> FakeOllama {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Seen::default();
         let (shared, known) = (seen.clone(), known_model.to_string());

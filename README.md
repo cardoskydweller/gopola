@@ -30,7 +30,8 @@ Two rules hold throughout:
   them, and gopola stores no second copy of tool output.
 - **No model unless the work needs one.** Search, timelines, digests and attribution are deterministic. The only
   model calls are optional: summaries of long sessions, local embeddings for meaning search, and, on macOS, a local
-  reranker for `ask` and a local model that scores which of your prompts were corrections (`friction`).
+  reranker for `ask` and a local model that scores which of your prompts were corrections (`friction`). `ask` and
+  `friction` can use Claude in place of their local model, if you choose it.
 
 It is fast enough to run on every prompt. On 1,090 transcripts (870 MB), a full index took 7.5 s and made a 19 MB
 database; an unchanged re-run takes 10–50 ms.
@@ -40,7 +41,7 @@ database; an unchanged re-run takes 10–50 ms.
 | Question | Command |
 |---|---|
 | Did we already do this? Which session was it? | `gopola search <words> [--project all]` |
-| What did we decide about X, in one command and without a chat model? | `gopola ask <question>` (macOS) |
+| What did we decide about X, in one command and with no model that writes the answer? | `gopola ask <question>` (macOS) |
 | Which of my prompts were me correcting a session, without reading every transcript? | `gopola friction --since <date> --project all` (macOS) |
 | What happened in that session? | `gopola show <session> [--turn N] [--grep <word>]` |
 | What happened around that hit or commit? | `gopola timeline <session:turn \| sha \| --query <words>>` |
@@ -122,7 +123,7 @@ What each one does:
 - **SessionEnd, `friction --auto`,** starts the ended session's friction scoring as a separate background process and
   returns at once, so a slow or deferred run never holds up the end of a session. It prints nothing (a database that
   cannot be opened is said on stderr, and it still exits 0); what a run did is a row that `gopola doctor` reads (see
-  "Model calls").
+  "Model calls"). It reads `GOPOLA_FRICTION_MODEL` from the environment that the hook runs in.
 
 Every hook form exits 0, so a broken index never stops a session. Errors go to stderr. You can use only the hooks
 you want; the first two are the core.
@@ -197,12 +198,19 @@ became 1.1 GB) and reads the copy once the original is gone ([reference](docs/re
 ## Privacy
 
 Nothing leaves your machine except session summaries (see "Model calls"), the one-time reranker download and, only if
-you opt in, text sent to an `https://` Ollama on another machine. With the Stop and SessionEnd hooks installed, a
-summary is sent on its own once a session reaches 20 turns. To keep everything local, leave out the two
-`summarize --auto` hooks; `embed` and `friction` talk only to the Ollama that `GOPOLA_OLLAMA` names, and gopola refuses
-any address that is not this Mac unless `GOPOLA_OLLAMA_REMOTE=1` is set and the address starts with `https://` (then
-`doctor` names the host). `ask` sends nothing; `ask --setup` makes one request to Hugging Face, to download the model,
-and checks the file's sha256 before `ask` will load it.
+you opt in, text sent to an `https://` Ollama on another machine. With the Stop and SessionEnd hooks installed, gopola
+sends a summary on its own once a session reaches 20 turns. To keep everything local, leave out the two
+`summarize --auto` hooks.
+
+`embed` talks only to the Ollama that `GOPOLA_OLLAMA` names. So does `friction` in local mode. gopola refuses any
+address that is not this Mac, unless `GOPOLA_OLLAMA_REMOTE=1` is set and the address starts with `https://` (then
+`doctor` names the host). In local mode, `ask` sends nothing. `ask --setup` makes one request to Hugging Face, to
+download the model. It checks the file's sha256 before `ask` will load it.
+
+One more thing leaves your machine, and only when you choose `claude` for `friction` or `ask`. Each sends text to
+Claude through your own `claude` login. `friction` sends the stored text of each typed prompt that it scores, 20 to a
+call. `ask` sends the question, the text of its 8 hits and the sentences of the one turn that it cites. The
+`<private>` rule and the redactions below hold for this text, because gopola sends the stored text.
 
 - Text inside `<private>…</private>` in a prompt or reply is stored as `[private]`, so it is never searchable and
   never sent to a model.
@@ -218,30 +226,66 @@ gopola works with no model at all. Four optional features use one:
   files, commit subjects; capped near 3k tokens) through `claude -p --safe-mode` (your own Claude login; the call gets
   90 s) and stores three lines: `asked:`, `done:`, `next:`. The Stop hook calls it only when a session has reached 20 turns and grown by 20 since its last summary,
   so short sessions cost nothing. The default model is Sonnet; pass `--model` for a stronger one.
+
+  The digest goes to `claude` on standard input, not in its arguments.
 - **Meaning search (local).** `gopola embed` sends each turn to a local [Ollama](https://ollama.com) (`ollama pull
   embeddinggemma-2:270m` first) and stores the vector in the same database. Unchanged turns are never embedded twice. `search` then ranks by words and meaning
   together; `--words` or `--meaning` picks one. With Ollama down, search says so in one line and uses words.
-- **Answers (local, macOS).** `gopola ask <question>` runs the same search over all projects, has a small reranker
-  (Qwen3-Reranker-0.6B, run in the process through llama.cpp and Metal) read the eight best hits, and prints the one
-  turn that answers the question and its key sentence, as `<session>:<turn>  <sentence>`, or `not found`. It never
-  makes up a reference: a turn it prints is one that the search returned. `gopola ask --setup` downloads the model
-  once (639 MB, checked by size and sha256, beside the database). While `ask` runs it holds about 1.3 GB at peak (1,344 MB
-  measured), freed when it exits. The first run after the download compiles Metal shaders, about 6 s once. Words and meaning
-  search still need the index and, for meaning, Ollama (see above); with Ollama down, `ask` says so and searches
-  by words.
-- **Friction (local, macOS).** `gopola friction` finds the prompts of yours that were corrections of a session,
-  without a read of every transcript. It scores each prompt you typed (not the reply; prompts under 2,000 characters,
-  never those of scripted sessions) in two ways and ranks by both. The first is d3 (`ollama pull d3:4b-nvfp4`), asked
-  through Ollama's `/v1/systemone` whether the prompt corrects the assistant. d3 is about 4 GB loaded and up to about 6.4 GB at peak: a run's
-  prompts share one load, and Ollama frees it 30 seconds after the last. The second is a classifier trained on the
-  labels you have confirmed (`friction --label`, `--confirm`, `--import-labels`) over the prompt's embedding; it stays
-  off until you have confirmed a correction and a prompt that was not one. Before a run and before each prompt
-  gopola reads the Mac's memory pressure. Level 2 (warning) is normal on a Mac in daily use, so only level 4
-  (critical) stops a run: if the run has called d3, it asks Ollama to free it; it records the run as deferred, and a later run picks the session
-  up again. The SessionEnd hook starts the scoring of each ended session this way, in the background.
+
+  Meaning search stays local: Anthropic offers no model that makes embeddings. Set `GOPOLA_SEARCH=words` to keep `search`
+  and `ask` off Ollama. `--meaning` on the command line still wins.
+- **Answers (local by default, macOS).** `gopola ask <question>` runs the same search over all projects. A small
+  reranker (Qwen3-Reranker-0.6B, run in the process through llama.cpp and Metal) reads the eight best hits. `ask` prints
+  the one turn that answers the question and its key sentence, as `<session>:<turn>  <sentence>`, or `not found`. It
+  never makes up a reference: a turn it prints is one that the search returned.
+
+  `gopola ask --setup` downloads the model once (639 MB, checked by size and sha256, beside the database). While `ask`
+  runs it holds about 1.3 GB at peak (1,344 MB measured), freed when it exits. The first run after the download compiles
+  Metal shaders, about 6 s once. Words and meaning search still need the index and, for meaning, Ollama (see above).
+  With Ollama down, `ask` says so and searches by words.
+
+  Set `GOPOLA_ASK_MODEL` to `claude` (Haiku), or pass `--model`, and Claude scores the hits in place of the reranker. It
+  goes through your own `claude` login. It needs no reranker file and no 1.3 GB. A call costs usage of your plan.
+
+  `ask` makes two calls: the question with the text of the 8 hits, then the sentences of the turn that it cites. A
+  `not found` answer costs one call. A question makes at most 10 calls. `ask` needs a not-found threshold for its model. Only Haiku has one (0.85, fitted on
+  2026-12-22). `ask` refuses any other `claude:<model>` until `eval ask --model claude:<model>` measures one.
+
+  On the eval set, Haiku gave the right first turn on 28 of 60 phrasings, against 20 of 60 for the reranker. It gave 6
+  wrong first citations, against 3. The median time of a question was 11.7 s, against 1.8 s, and a question cost about
+  0.0017 USD by the CLI's estimate (`docs/research/model-choice/2026-12-haiku-vs-local.md`, 2026-12-22).
+- **Friction (local by default, macOS).** `gopola friction` finds the prompts of yours that were corrections of a
+  session, without a read of every transcript. It scores each prompt you typed (not the reply; prompts under 2,000
+  characters, never those of scripted sessions). In local mode, it scores in two ways and ranks by both. The first is d3
+  (`ollama pull d3:4b-nvfp4`), asked through Ollama's `/v1/systemone` whether the prompt corrects the assistant.
+
+  d3 is about 4 GB loaded and up to about 6.4 GB at peak: a run's prompts share one load, and Ollama frees it 30 seconds
+  after the last. The second way is a classifier trained on the labels you have confirmed (`friction --label`,
+  `--confirm`, `--import-labels`) over the prompt's embedding. It stays off until you have confirmed a correction and a
+  prompt that was not one.
+
+  Before a run and before each prompt gopola reads the Mac's memory pressure. Level 2 (warning) is normal on a Mac in
+  daily use, so only level 4 (critical) stops a run. If the run has called d3, it asks Ollama to free it. It records the
+  run as deferred, and a later run picks the session up again. The SessionEnd hook starts the scoring of each ended
+  session this way, in the background.
+
   `friction --since <date> --project all` scores and lists older sessions; see the cost in
   [the reference](docs/reference.md#friction-local-macos). `gopola doctor` says which ended sessions are still
   unscored.
+
+  In local mode, `friction` starts Ollama itself when none answers. It runs `ollama serve` from your `PATH` when
+  `GOPOLA_OLLAMA` is an `http://` address on this Mac and at least 8,467 MB of memory is free. It stops that server when
+  the run ends, and it never stops an Ollama that was already up. With less memory, or with no `ollama`, `friction`
+  skips the run and gives the reason. A later run picks the session up.
+
+  Set `GOPOLA_FRICTION_MODEL` to `claude` (Haiku), or pass `--model`, and Claude scores each prompt through your own
+  `claude` login. No local model loads, so a run costs usage of your plan and no memory. It sends the stored text of each
+  typed prompt that it scores, 20 prompts to a call. The model's score ranks the list, with no classifier. The
+  SessionEnd hook reads `GOPOLA_FRICTION_MODEL` from the environment that it runs in.
+
+  On the eval set, Haiku alone gave an average precision of 0.651 to 0.690 in three runs, against 0.682 for the local
+  default. A call of 20 prompts cost 0.00086 USD by the CLI's estimate
+  (`docs/research/model-choice/2026-12-haiku-vs-local.md`, 2026-12-22).
 
 ## Configuration
 
@@ -254,6 +298,12 @@ gopola works with no model at all. Four optional features use one:
 | `GOPOLA_OLLAMA_REMOTE` | unset | `1` lets `GOPOLA_OLLAMA` name another machine, over `https://` only (checked against the system trust store); `doctor` names the host |
 | `GOPOLA_EMBED_MODEL` | `embeddinggemma-2:270m` | the embedding model |
 | `GOPOLA_SYSCTL` | `/usr/sbin/sysctl` | the program that `friction` runs to read the Mac's memory pressure; set, it is also the pressure source on a machine that is not macOS |
+| `GOPOLA_FRICTION_MODEL` | `local` | where `friction` scores: `local`, `claude` (Haiku) or `claude:<model>`, through your own `claude` login. `--model` on the command wins |
+| `GOPOLA_ASK_MODEL` | `local` | where `ask` scores: `local` (the reranker), `claude` or `claude:<model>`. `ask` refuses a `claude:<model>` that has no measured threshold; Haiku has one |
+| `GOPOLA_SEARCH` | unset | `words` keeps `search` and `ask` off Ollama. `--meaning` on the command line wins. gopola refuses any other value |
+| `GOPOLA_OLLAMA_BIN` | `ollama` | the program that `friction` runs as `<program> serve` when no Ollama answers and memory allows |
+| `GOPOLA_MEMORY_PRESSURE` | `/usr/bin/memory_pressure` | the program that `friction` runs with `-Q` to read the free memory before it starts Ollama |
+| `GOPOLA_CLAUDE` | `claude` | the program that `summarize` and every Claude call run |
 | `CLAUDE_PROJECT_DIR` | the launch directory | overrides the project for scripted sessions |
 
 ## Cloud sessions
@@ -300,12 +350,12 @@ claude-mem runs on every tool call, and keeps the same `<private>` convention an
   subagent transcripts, or Codex skills. Add count rules to `src/insight.rs`.
 - **Search by meaning.** `src/embed.rs` and `src/cmds.rs` rank sessions by words and local vectors. Not built:
   in-process embeddings. Add vector logic to `src/embed.rs` and query behavior to `src/cmds.rs`.
-- **Answer a question with one turn.** `src/ask.rs` reads the search hits and chooses the answer and its sentence;
-  `src/rerank.rs` scores texts with the local reranker; `src/eval.rs` scores `ask` on an eval set. Not built:
-  `ask` outside macOS, or a chat model. Add answer rules to `src/ask.rs` and scoring to
-  `src/eval.rs`.
-- **Find friction.** `src/friction.rs` scores typed prompts with d3 and a classifier trained on your confirmed labels.
-  Not built: scoring the reply, or prompts of 2,000 characters or more or over 3,900 bytes. Add scoring rules to `src/friction.rs`.
+- **Answer a question with one turn.** `src/ask.rs` reads the search hits and chooses the answer and its sentence.
+  `src/rerank.rs` scores texts with the local reranker. `src/claude.rs` makes the Claude calls of claude mode.
+  `src/eval.rs` scores `ask` on an eval set. Not built: `ask` outside macOS, or a model that writes the answer. Add
+  answer rules to `src/ask.rs` and scoring to `src/eval.rs`.
+- **Find friction.** `src/friction.rs` scores typed prompts with d3 and a classifier trained on your confirmed labels,
+  or with Claude through `src/claude.rs`. Not built: scoring the reply, or prompts of 2,000 characters or more or over 3,900 bytes. Add scoring rules to `src/friction.rs`.
 - **Ignore whitespace in blame and show line ranges.** `src/authored.rs` does both. Not built: moved-line or
   copied-line detection. Add blame behavior to `src/authored.rs`.
 - **Search commands and filter turns.** `src/index.rs` stores command data; `src/cmds.rs` handles

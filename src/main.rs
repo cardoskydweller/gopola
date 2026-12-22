@@ -1,9 +1,10 @@
-//! gopola — what happened in past Claude Code sessions, from the transcripts; local embeddings for meaning search, a local reranker for `ask` and a local model for `friction` (macOS), one cloud model call (summarize).
+//! gopola — what happened in past Claude Code sessions, from the transcripts; local embeddings for meaning search, a local reranker for `ask` and a local model for `friction` (macOS), each of the two can use Claude instead (`--model`), and one cloud model call (summarize).
 
 mod archive;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod ask;
 mod authored;
+mod claude;
 mod cmds;
 mod codex;
 mod commands;
@@ -26,19 +27,19 @@ mod weight;
 use cmds::Opts;
 
 const USAGE: &str = "\
-gopola — past Claude Code sessions, from the transcripts; meaning search through local Ollama, `ask` through a local reranker and `friction` through a local model (macOS)
+gopola — past Claude Code sessions, from the transcripts; meaning search through local Ollama, `ask` through a local reranker and `friction` through a local model (macOS), or either through Claude (--model, GOPOLA_ASK_MODEL, GOPOLA_FRICTION_MODEL)
 
   gopola index [--full] [--quiet]
   gopola archive                          # copy transcripts quiet for an hour into gopola's archive (index does it too)
   gopola recent [--project P|all] [-n 6] [--commits 2] [--lines 30] [--all] [--exclude <session-id>]   # scripted Copilot runs are one folded line; --all lists them; --exclude leaves one session out
   gopola search <query> [--project P|all] [--since D] [--until D] [--kind prompt|reply|command|commit|summary|title|observation] [--order rank|date] [-n 10] [--words | --meaning]
                                           # a word after -- is a word, even one that starts with -
-  gopola ask <question> [--project P] [--since D] [--until D]   # the turn that answers it and its key sentence, or \"not found\"; a local reranker, macOS
+  gopola ask <question> [--project P] [--since D] [--until D] [--model local|claude[:<model>]]   # the turn that answers it and its key sentence, or \"not found\"; a local reranker (macOS) or Claude
   gopola ask --setup                      # download the reranker (639 MB, once)
-  gopola eval ask --dir <eval folder>     # score ask on an eval set: right first turn, wrong cites, good outcomes, sentence score, time, memory (macOS)
-  gopola eval friction --dir <eval folder>   # score friction mining on an eval set (d3, the classifier left one session out, FR-3): AP, top-k, flags; opens no database (macOS)
+  gopola eval ask --dir <eval folder> [--model local|claude[:<model>]]   # score ask on an eval set: right first turn, wrong cites, good outcomes, sentence score, time, memory (macOS)
+  gopola eval friction --dir <eval folder> [--model local|claude[:<model>]]   # score friction mining on an eval set (d3, the classifier left one session out, FR-3): AP, top-k, flags; opens no database (macOS, or any machine with --model claude)
   gopola embed [--limit N] [--quiet]      # vectors for meaning search, through local Ollama (GOPOLA_OLLAMA, GOPOLA_EMBED_MODEL)
-  gopola friction --session <prefix> | --since D [--project P|all] [-n 10] [--quiet]   # score typed prompts with d3 + the classifier, then list the likeliest corrections; --quiet prints nothing
+  gopola friction --session <prefix> | --since D [--project P|all] [-n 10] [--quiet] [--model local|claude[:<model>]]   # score typed prompts with d3 + the classifier, or with Claude alone; then list the likeliest corrections; --quiet prints nothing
   gopola friction --import-labels <file> | --label <ref> <label> | --pending | --confirm <ref> [<label>]   # labels the classifier trains on
   gopola friction --auto                  # SessionEnd hook: starts the ended session's scoring in the background, reads the session id from stdin
   gopola show <session-prefix> [--turn N] [--grep <word>]   # --grep: only turns whose prompt, reply or commands mention it
@@ -53,7 +54,7 @@ gopola — past Claude Code sessions, from the transcripts; meaning search throu
   gopola hooks <session-prefix> [--grep <text>] [--head N] [--json]   # every hook run: time, hook, status, duration, command (first line, 160 chars); stderr or a block's reason always, output with --head
   gopola context <session-prefix> [--grep <text>] [--json]   # a Copilot session's system prompt, instruction updates and hook context; --grep: matches per part
   gopola digest [--since D] [--until D] [--project P|all] [--commits 3]   # per project per day, no model
-  gopola summarize <session-prefix> [--model claude-sonnet-5]   # the one cloud model call; --auto = Stop hook, --auto --final = SessionEnd
+  gopola summarize <session-prefix> [--model <model id>]   # a model call through your claude login (claude-sonnet-5 unless --model names another); --auto = Stop hook, --auto --final = SessionEnd
   gopola handback <agent-id-prefix> [--since <time>]   # the last report a subagent returned to its session, as received (exit 1: none yet); --since: every report at or after a UTC time
   gopola authored [<repo>] [--ref R] [--since D] [--path P] [--author E] [--no-merges] [--no-bumps]   # commits on R from Claude Code sessions
   gopola blame <file|dir> [--ref R] [--summary | --ranges] [--no-ignore-whitespace] [--since D] [--author E]   # surviving lines on R (whitespace-only changes ignored), marked with the session that wrote them
@@ -91,7 +92,7 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Opts { json: false, project: None, n: 0, commits: 2, lines: 30, since: None, kind: None,
-        turn: None, full: false, quiet: false, model: "claude-sonnet-5".into(),
+        turn: None, full: false, quiet: false, model: None,
         until: None, before: 3, after: 3, hook: false, auto: false, final_: false, no_footer: false,
         reads: false, query: false, order: "rank".into(), grep: None, words: false, meaning: false,
         git_ref: None, path: None, author: None, summary: false, no_merges: false, no_bumps: false,
@@ -116,7 +117,7 @@ fn main() {
             "--lines" => o.lines = need(&mut it, "--lines").parse().unwrap_or(30),
             "--since" => o.since = Some(need(&mut it, "--since")),
             "--kind" => o.kind = Some(need(&mut it, "--kind")),
-            "--model" => o.model = need(&mut it, "--model"),
+            "--model" => o.model = Some(need(&mut it, "--model")),
             "--until" => o.until = Some(need(&mut it, "--until")),
             "--before" => o.before = need(&mut it, "--before").parse().unwrap_or(3),
             "--after" => o.after = need(&mut it, "--after").parse().unwrap_or(3),
@@ -171,7 +172,7 @@ fn main() {
     // search and ask take only the flags they read; a flag that is dropped takes its word, and the next, out of the query.
     let own: &[&str] = match cmd.as_str() {
         "search" => &["--project", "-p", "--since", "--until", "--kind", "--order", "-n", "--limit", "--words", "--meaning", "--json"],
-        "ask" => &["--project", "-p", "--since", "--until", "--json", "--setup"],
+        "ask" => &["--project", "-p", "--since", "--until", "--json", "--setup", "--model"],
         _ => &[],
     };
     if matches!(cmd.as_str(), "search" | "ask") && let Some(flag) = seen.iter().find(|f| !own.contains(&f.as_str())) {

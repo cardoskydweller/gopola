@@ -3,6 +3,136 @@
 What changed in each version, and why. Every feature here was built after a real question went unanswered, so each
 entry names the question.
 
+## 0.22.0 — 2026-12-22
+
+`friction` and `ask` can run on Claude. `search` can stay off Ollama. `friction` starts its own Ollama. Every default
+stays as it was: nothing changes until you set a variable.
+
+**New: `friction` and `ask` can run on Claude.** The question: can these two run without the memory of a local model?
+`GOPOLA_FRICTION_MODEL` and `GOPOLA_ASK_MODEL` (or `--model` on one command) take `local` (the default), `claude`
+(Haiku) or `claude:<model>`. The call goes through your own `claude` login. No local model loads. A run costs usage of
+your Claude plan and no memory.
+
+**What each one sends to Claude.**
+- `friction` sends the stored text of each typed prompt that it scores, 20 prompts to a call, as JSON on standard
+  input. It loads no d3 and no classifier. The list ranks by the model's score.
+- `ask` makes two calls. The first sends the question and the text of the 8 hits. For a turn, that is 600 characters
+  of its prompt and 600 of its last text block. For any other hit, it is the snippet. The second call sends the
+  sentences of the one turn that `ask` cites, each of 600 characters or less. An answer of `not found` costs one call.
+  A question makes at most 10 calls. It makes one for the hits, up to 8 more when it asks again about the hits, and one
+  for the sentences.
+
+**What gopola checks in each answer.** Each call asks the CLI for a fixed answer shape (`--json-schema`). Haiku put 3 of 24
+answers in a code fence before the call asked for a fixed shape. gopola checks the count, the ids, duplicates and the 0-to-1
+range of the scores. When an answer has the wrong shape, `friction` asks again, one prompt at a time. `friction` marks a
+prompt whose answer still has the wrong shape, and does not ask about it again until its text changes.
+
+`ask` asks again, one hit at a time, when its answer about the hits has the wrong shape. It does not ask again about the
+sentences. When that answer has the wrong shape, the sentences have no score. `ask` then cites the turn with no key
+sentence. `ask` gives a hit whose own answer still has the wrong shape no score, so the hit cannot be the answer.
+
+Each call also tells the CLI how many items it holds, so the CLI checks the count, the ids and the range itself. A call
+that scores also sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to 1024 plus 100 for each item. A reply that runs on then ends at
+that limit (claude 2.1.353, seen with the limit at 64). gopola counts it as a malformed answer.
+
+A prompt can lead the model away from the shape, so that the CLI stops after its own retries (the subtype
+`error_max_structured_output_retries`). gopola reads this as an answer with the wrong shape, not as a failed call. The
+usage line counts that call and its cost.
+
+A prompt can also make the call fail, for example when the reply runs on past the 90 s limit. When the call of 20 prompts
+fails, `friction` asks again, one prompt at a time. A single call that fails waits. `friction` marks its prompt only when
+a call after it answers. That call is the single call of a later prompt, or a control call. An answer before the failure
+does not count, because the service can fail in the middle of a chunk.
+
+`friction` does not ask about a marked prompt again until its text changes.
+
+A control call is one call on a fixed sentence that gopola writes. It never holds text from a session. `friction` makes
+a control call in three cases. Two single calls fail in a row. The last single call of a chunk fails. The one call of a
+chunk of one prompt fails.
+
+The usage line counts the control call. `friction` does not store its score.
+- When the control call answers, the service works. `friction` marks the prompts of the failed calls and continues.
+- When the control call fails, the cause is an outage or a lost login (not logged in, no connection). `friction` stops
+  the run as `failed`, keeps the answers that landed, and marks none of the prompts whose calls failed after the last answer. A failure names the CLI's own text. When the
+  CLI gives none, it names the `subtype` of its answer.
+
+The cost has a limit. An outage that starts with a chunk costs 4 calls: the call of the chunk, two single calls and the
+control call. An outage that starts after k answers costs k + 4 calls. A
+chunk in which every prompt fails costs 31 calls at most: the call of the chunk, 20 single calls and 10 control calls.
+The same rule holds when the call of the chunk gave an answer with the wrong shape.
+
+One case stays open. If the network drops and comes back within seconds around one single call, `friction` can mark that
+one prompt for good. Each such drop costs one prompt.
+
+`ask` makes no control call, because a question makes 10 calls at most. `ask` asks again about its 8 hits as before. A hit
+whose own call fails gets no score.
+
+The question fails with the reason in three cases. Two single calls fail before a hit has answered. There is one hit, and its call fails. A single call fails after an answer with the wrong shape.
+
+`ask` stores nothing, so a hit with no score is lost for that question only. If the network drops in the middle of a
+question, the question can end as `not found` in place of an error.
+
+When a call fails, the run keeps the answers of the calls before it. A run on Claude needs no memory check, so `friction`
+runs on Claude off macOS too.
+
+**The threshold and the usage.** `ask` needs a not-found threshold for its model. Haiku's is 0.85, fitted on 2026-12-22.
+`ask` refuses any other `claude:<model>`, before it searches or calls, until `eval ask --model claude:<model>` measures
+one.
+
+Every output of a Claude run names the model ids that the CLI reported. It also gives the usage and the cost by the
+CLI's own figures. `ask` prints this on stderr and adds `model` and `usage` to `--json`. `friction` prints it under its
+list and adds the same keys to `--json`. `friction --auto` reads `GOPOLA_FRICTION_MODEL` only, so set it where the hook
+runs. `friction --auto` refuses `--model`.
+
+**Measured** on the eval sets. The report is `docs/research/model-choice/2026-12-haiku-vs-local.md`, dated 2026-12-21
+and 2026-12-22.
+- `friction`: 224 prompts, 30 corrections. Haiku alone gives an average precision of 0.651 to 0.690 in three runs. The
+  local FR-3 gives 0.682. Each call of 20 prompts costs 0.00086 USD by the CLI's estimate.
+- `ask`: 34 questions in 68 phrasings, 60 with an answer. Haiku gives the right first turn on 28 of 60, against 20 of
+  60. It gives 53 of 68 good outcomes, against 44. It gives 6 wrong first citations, against 3. The median time of a
+  question is 11.7 s against 1.8 s, and a question costs about 0.0017 USD.
+
+On your own login, these figures are usage of your plan, not a bill. No default changed. You decide from these numbers.
+
+**New: `eval ask --model` and `eval friction --model`.** They measure a Claude model on an eval folder, as the local
+runs measure the local models. Each prints the model's usage as its last line. An eval that stops prints where it
+stopped and what it spent, on stderr. `eval ask` fits the threshold for the model that it measures. It refuses
+`GOPOLA_SEARCH=words`.
+
+`eval ask` also counts the hits and the sentences that have no score, in its report and in `--json` (`unscored`). It
+prints no text.
+
+`eval friction` with Claude prints the model's own row. When Ollama answers, it also prints the classifier and FR-3,
+with the model's scores in place of d3's. It does not start Ollama for this. The done line judges the model's average
+precision alone. When the classifier fails, the table still prints and the exit code is 1.
+
+**New: `GOPOLA_SEARCH=words`.** `search` and `ask` use word search only and never contact Ollama. `--meaning` on the
+command line still wins. Unset or empty keeps words and meaning. gopola refuses any other value.
+
+Meaning search stays
+local, because Anthropic offers no model that makes embeddings. `doctor` prints the three settings in one `models:`
+line.
+
+**New: `friction` starts its own Ollama.** In local mode, when Ollama does not answer at `GOPOLA_OLLAMA`, `friction`
+starts `ollama serve` from your `PATH`. It does this only when at least 8,467 MB of memory is free. `GOPOLA_OLLAMA_BIN`
+names another program.
+
+`friction` reads the free memory with `memory_pressure -Q`, and `GOPOLA_MEMORY_PRESSURE` names
+another program for that. It waits up to 30 s for the server. When the run ends, it stops that server, and only that one.
+
+With less memory, or with no `ollama`, the run is `skipped` with the reason and exits 0. A later run picks the session
+up. `friction` starts nothing when no prompt needs a score. It never starts an Ollama that is off this Mac, and it
+never stops one that was already up. A gopola that you stop with Ctrl-C leaves the server that it started: stop
+that server yourself.
+
+**Changed: `summarize` sends the digest on standard input** and reads `claude`'s JSON answer. The digest no longer
+shows in the process list. `GOPOLA_CLAUDE` still names the program that every Claude call runs. When a call fails, the
+error gives the CLI's own text if its JSON says `is_error`. When you log out, `claude` 2.1.353 says `Not logged in ·
+Please run /login` this way.
+
+Otherwise the error gives the first line of stderr, or the first line of plain output that does not start like JSON, or
+fixed text. An error never shows what the model answered.
+
 ## 0.21.1 — 2026-12-03
 
 A fix release. After updating, run `gopola index`, `gopola embed` and `gopola ask --setup` once each (the first two are

@@ -453,7 +453,21 @@ pub fn doctor(o: &Opts) -> Res {
         Ok(_) => ("ok", format!("ollama answers at {} with {}", crate::embed::shown_address(&e.base), e.model)),
         Err(err) => ("fix", err.to_string()),
     });
-    findings.push(crate::friction::doctor_line(&c, crate::friction::has_pressure_source())?);
+    let model = |var: &str, local: &str| match crate::claude::Choice::pick(None, var) {
+        Ok(crate::claude::Choice::Local) => Ok(local.to_string()),
+        Ok(c) => Ok(format!("{} through your claude login", c.label())),
+        Err(e) => Err(e),
+    };
+    let settings = [model("GOPOLA_FRICTION_MODEL", "local (d3 and the classifier, through Ollama)"),
+                    model("GOPOLA_ASK_MODEL", "local (the reranker)"),
+                    crate::cmds::words_only().map(|w| if w { "words only".to_string() } else { "words and meaning".to_string() })];
+    match settings {
+        [Ok(f), Ok(a), Ok(s)] => findings.push(("info", format!("models: friction {f}; ask {a}; search {s}"))),
+        _ => for e in settings.into_iter().filter_map(Result::err) { findings.push(("fix", e)) },
+    }
+    // A setting that does not parse is reported by the models line above; the friction line then counts as local.
+    let choice = crate::claude::Choice::pick(None, "GOPOLA_FRICTION_MODEL").unwrap_or(crate::claude::Choice::Local);
+    findings.push(crate::friction::doctor_line(&c, crate::friction::has_pressure_source(), &choice)?);
     // What the session-start block costs for this project, in lines and characters.
     let project = crate::cmds::default_project();
     if let Ok(out) = std::process::Command::new(std::env::current_exe().unwrap_or_default())
