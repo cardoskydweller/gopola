@@ -303,13 +303,16 @@ const MEASURES: [(&str, &[&str]); 10] = [
     ("sentence score, all sentences", &["sentence", "all"]),
 ];
 
+/// `scorer` is `Some(the scorer's name)` for a Claude run: the report names the model in place of the reranker's load time.
 #[cfg(target_os = "macos")]
-fn print_report(report: &serde_json::Value, phrasings: usize, questions: usize, load_s: f64, time: &serde_json::Value, peak: Option<f64>) {
+fn print_report(report: &serde_json::Value, phrasings: usize, questions: usize, load_s: f64, time: &serde_json::Value, peak: Option<f64>,
+    scorer: Option<&str>) {
     use crate::transcript::printable;
     use serde_json::Value;
     let cell = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
     let secs = |v: &Value| v.as_f64().map_or("-".to_string(), |s| format!("{s:.2} s"));
-    println!("eval ask: {phrasings} phrasings of {questions} questions; threshold candidates: all phrasings; model loaded in {load_s:.1} s");
+    let scored_by = scorer.map_or_else(|| format!("model loaded in {load_s:.1} s"), |s| format!("scored by {s}"));
+    println!("eval ask: {phrasings} phrasings of {questions} questions; threshold candidates: all phrasings; {scored_by}");
     for (name, key) in [("A, not_found", "not_found"), ("D, best_turn", "best_turn")] {
         let rule = &report["non_turn"][key];
         println!("\nnon-turn rule {name}\n  {:<32} {:>9} {:>9}", "", "all", "committed");
@@ -332,11 +335,15 @@ fn print_report(report: &serde_json::Value, phrasings: usize, questions: usize, 
 }
 
 /// `eval ask --dir <folder>`: every phrasing is searched as `ask` searches (8 hits, all projects, before the row's `until`),
-/// the hits are ranked by the reranker, and both non-turn rules are scored.
+/// the hits are ranked by the reranker, or with `--model claude[:<m>]` by the model (nothing local loads for it), and both
+/// non-turn rules are scored.
 #[cfg(target_os = "macos")]
 fn ask_eval(o: &Opts) -> Res {
+    use crate::claude::{self, Choice, Usage};
     use crate::{ask, cmds, embed, transcript::{json_text, printable}};
+    let choice = Choice::pick(o.model.as_deref(), "GOPOLA_ASK_MODEL")?;
     let dir = std::path::Path::new(o.dir.as_deref().ok_or("eval ask needs --dir <eval folder>")?);
+    if cmds::words_only()? { return Err("eval ask measures words and meaning together: unset GOPOLA_SEARCH".into()) }
     let questions = ask_score::read_questions(dir)?;
     let gold = ask_score::read_gold_sentences(dir)?;
     let c = crate::db::open()?;
@@ -358,19 +365,35 @@ fn ask_eval(o: &Opts) -> Res {
             searched.push((q, phrasing, text, ask::docs(&c, &found.rows)?, search_secs));
         }
     }
-    let model = ask::model_path();
-    ask::check_model_file(&model)?;
-    ask::check_stamp(&model)?;
-    let start = std::time::Instant::now();
-    let reranker = crate::rerank::load(&model)?;
-    let load_s = start.elapsed().as_secs_f64();
-    let mut scorer = reranker.scorer()?;
+    // Claude mode needs no reranker file and loads nothing: `load_s` is 0.
+    let (reranker, load_s) = if choice == Choice::Local {
+        let model = ask::model_path();
+        ask::check_model_file(&model)?;
+        ask::check_stamp(&model)?;
+        let start = std::time::Instant::now();
+        let reranker = crate::rerank::load(&model)?;
+        (Some(reranker), start.elapsed().as_secs_f64())
+    } else {
+        (None, 0.0)
+    };
+    let mut scorer = reranker.as_ref().map(|r| r.scorer()).transpose()?;
+    let (bin, mut usage) = (claude::program(), Usage::default());
     let mut runs = Vec::new();
+    let alias = choice.alias();
     for (q, phrasing, text, docs, search_secs) in searched {
-        if !scorer.fits(text) {
-            return Err(format!("{} {phrasing}: the question is too long to score", printable(&q.id)).into());
-        }
-        let ranked = ask::rank(&mut scorer, text, &docs, ask::SentencesOf::BestTurn)?;
+        // Local mode has loaded the reranker, so it has a scorer; Claude mode has none.
+        let ranked = match scorer.as_mut() {
+            Some(s) => {
+                if !s.fits(text) {
+                    return Err(format!("{} {phrasing}: the question is too long to score", printable(&q.id)).into());
+                }
+                ask::rank(s, text, &docs, ask::SentencesOf::BestTurn)?
+            }
+            // The threshold is unused with `BestTurn`: the eval fits its own.
+            None => ask::rank_claude(&bin, alias, text, &docs, ask::SentencesOf::BestTurn, f32::NEG_INFINITY, &mut usage).inspect_err(|_| {
+                eprintln!("eval ask stopped at {} {phrasing}; spent so far: {}", printable(&q.id), usage.line(alias));
+            })?,
+        };
         runs.push(ask_score::Run {
             id: q.id.clone(), phrasing, client: q.client, expects_answer: q.expects_answer,
             gold: q.gold.clone(), gold_sessions: q.gold_sessions.clone(),
@@ -382,14 +405,27 @@ fn ask_eval(o: &Opts) -> Res {
     let scored = ask_score::scored(&runs, &gold);
     let time = ask_score::time_stats(&runs);
     let peak = peak_footprint_mb();
+    // The hits and the sentences that the model left without a score: a malformed answer, or a sentence too long to send.
+    let unscored_hits = runs.iter().flat_map(|r| &r.ranked.scores).filter(|s| s.is_none()).count();
+    let unscored_sentences = runs.iter().flat_map(|r| &r.ranked.sentences).filter(|(_, s)| s.is_none()).count();
     if o.json {
         let label = |r: &ask_score::Run, i: Option<usize>| i.map(|i| printable(&r.labels[i]));
         let rows: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::json!({"id": r.id, "phrasing": r.phrasing,
             "top": label(r, r.ranked.top), "best_turn": label(r, r.ranked.best_turn), "score": r.ranked.top.and_then(|i| r.ranked.scores[i])})).collect();
-        println!("{}", json_text(&serde_json::json!({"phrasings": runs.len(), "questions": questions.len(), "load_s": (load_s * 100.0).round() / 100.0,
-            "time": time, "peak_footprint_mb": peak, "non_turn": scored["non_turn"], "non_turn_kept": scored["non_turn_kept"], "rows": rows})));
+        let usage = if choice == Choice::Local { serde_json::Value::Null } else { usage.json(alias) };
+        let unscored = (choice != Choice::Local).then(|| serde_json::json!({"hits": unscored_hits, "sentences": unscored_sentences}));
+        println!("{}", json_text(&serde_json::json!({"phrasings": runs.len(), "questions": questions.len(), "model": choice.label(), "usage": usage,
+            "unscored": unscored,
+            "load_s": (load_s * 100.0).round() / 100.0, "time": time, "peak_footprint_mb": peak, "non_turn": scored["non_turn"],
+            "non_turn_kept": scored["non_turn_kept"], "rows": rows})));
     } else {
-        print_report(&scored, runs.len(), questions.len(), load_s, &time, peak);
+        let scorer = format!("{} ({})", choice.label(), printable(&usage.models_or(alias)));
+        print_report(&scored, runs.len(), questions.len(), load_s, &time, peak, (choice != Choice::Local).then_some(scorer.as_str()));
+        // The report ends with what the calls cost.
+        if choice != Choice::Local {
+            println!("{unscored_hits} hits and {unscored_sentences} sentences had no score (a malformed answer, or a sentence over {} characters)", ask::CLIP);
+            println!("{}", usage.line(alias));
+        }
     }
     Ok(())
 }

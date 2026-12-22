@@ -209,6 +209,23 @@ impl Embedder {
         Ok(format!("{}{path}", self.base))
     }
 
+    /// Whether something answers at `base`: any HTTP status to `GET /api/version` is an answer (a real Ollama says 200),
+    /// a refused, timed-out or not-allowed request is not. Gives up after 2 s.
+    pub fn answers(&self) -> bool {
+        let Ok(url) = self.url("/api/version") else { return false };
+        self.agent.get(&url).config().timeout_global(Some(std::time::Duration::from_secs(2))).build().call().is_ok()
+    }
+
+    /// `host:port` for `OLLAMA_HOST`, when `base` is this Mac over `http://` (the port is the address's, else 80, which
+    /// is where requests go): the only place where `ollama serve` would answer what gopola asks. `None` otherwise.
+    pub fn serve_address(&self) -> Option<String> {
+        let u = readable(&self.base)?;
+        if !matches!(destination(&self.base, self.remote_ok), Ok(None)) || !u.scheme_str()?.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        Some(format!("{}:{}", u.host()?, u.port_u16().unwrap_or(80)))
+    }
+
     /// A failed request, by what failed: refused, a connect/resolve timeout or no such host means nothing answered;
     /// anything else (a peer that hung up mid-answer, a body that is not JSON) is a bad answer, in ureq's words.
     fn failed(&self, at: &str, e: ureq::Error) -> EmbedError {
@@ -696,5 +713,19 @@ mod tests {
         malformed("");
         malformed("http://TOKEN/x@127.0.0.1:9");            // an `@` after the authority: TOKEN would be the host
         malformed("https://TOKENABC/rest@host.example");    // ... and, opted in, a name for DNS
+    }
+
+    #[test]
+    fn ollama_is_served_only_where_plain_http_is_what_gopola_asks() {
+        let at = |base: &str| {
+            let mut e = Embedder::from_env();
+            (e.base, e.remote_ok) = (base.into(), true);
+            e.serve_address()
+        };
+        assert_eq!(at("http://127.0.0.1:11499").as_deref(), Some("127.0.0.1:11499"));
+        assert_eq!(at("http://localhost").as_deref(), Some("localhost:80"), "no port is the port that requests use");
+        for not_here in ["https://127.0.0.1:11434", "http://0.0.0.0:11434", "https://ollama.example"] {
+            assert_eq!(at(not_here), None, "{not_here}");
+        }
     }
 }

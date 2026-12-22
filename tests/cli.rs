@@ -55,8 +55,93 @@ const NO_OLLAMA: &str = "http://127.0.0.1:9";
 /// The model the fakes know and the fixtures were captured with.
 const MODEL: &str = "embeddinggemma-2:270m";
 
+/// The settings that decide which program or model a run reaches, set so that a test which forgets one finds a dead
+/// end and a value in the owner's shell never reaches it.
+fn scrub(cmd: &mut Command) -> &mut Command {
+    cmd.env("GOPOLA_CLAUDE", "/usr/bin/false").env("GOPOLA_OLLAMA_BIN", "/nonexistent/ollama")
+        .env("GOPOLA_MEMORY_PRESSURE", "/nonexistent/memory_pressure").env_remove("GOPOLA_FRICTION_MODEL")
+        .env_remove("GOPOLA_ASK_MODEL").env_remove("GOPOLA_SEARCH")
+}
+
+/// The one `Command::new` for the gopola binary in this file (the two shim scripts name it inside their text and call
+/// `scrub` for their own commands). A test sets a stand-in with `.env` after it. It points `claude`, `ollama` and the
+/// memory-pressure program at dead ends; the Ollama address is the caller's (`NO_OLLAMA` or a fake's url).
+fn bare_gopola() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_gopola"));
+    scrub(&mut c);
+    c
+}
+
+/// `<fake><suffix>`: the files that `fake_claude`'s script keeps beside itself.
+fn fake_file(fake: &Path, suffix: &str) -> PathBuf {
+    let mut p = fake.as_os_str().to_owned();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// A stand-in `claude` in `w.base`: call `n` saves its arguments (one per line) and its stdin, then prints `answers[n-1]`
+/// (the last answer again past the end) and exits 0. Read it back with `fake_calls`, `fake_args` and `fake_stdin`.
+fn fake_claude(w: &World, answers: &[String]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = w.base.join("fake-claude.sh");
+    // A second stand-in in the same world starts again from call 1, with none of the first one's answers.
+    for e in fs::read_dir(&w.base).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("fake-claude.sh.") {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    fs::write(&fake, concat!(
+        "#!/bin/sh\n",
+        "n=$(( $(cat \"$0.n\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"$0.n\"\n",
+        "printf '%s\\n' \"$@\" > \"$0.args.$n\"\n",
+        "cat > \"$0.stdin.$n\"\n",
+        "if [ -f \"$0.answer.$n\" ]; then cat \"$0.answer.$n\"; else cat \"$0.answer.last\"; fi\n",
+    )).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    for (i, a) in answers.iter().enumerate() {
+        fs::write(fake_file(&fake, &format!(".answer.{}", i + 1)), a).unwrap();
+    }
+    fs::write(fake_file(&fake, ".answer.last"), answers.last().expect("an answer")).unwrap();
+    fake
+}
+
+/// What `claude -p --output-format json` prints for an answer: one line with `is_error`, `result`, the cost and the
+/// per-model usage that the CLI reports.
+fn claude_json(result: &str) -> String {
+    serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "result": result,
+        "total_cost_usd": 0.0125, "modelUsage": {"claude-haiku-5-5": {"inputTokens": 1200, "outputTokens": 40,
+        "cacheReadInputTokens": 9000, "cacheCreationInputTokens": 0, "costUSD": 0.0125}}}).to_string()
+}
+
+/// What `claude -p --output-format json --json-schema <the scores schema>` prints: the scores in `structured_output`, and
+/// `result` as the same object's text.
+fn claude_scored(scores: serde_json::Value) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&claude_json("")).unwrap();
+    v["structured_output"] = serde_json::json!({"scores": scores});
+    v["result"] = v["structured_output"].to_string().into();
+    v.to_string()
+}
+
+/// What `claude -p --output-format json` prints, with exit 1, when there is no login.
+const NOT_LOGGED_IN: &str = r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#;
+
+/// How many times the stand-in ran.
+fn fake_calls(fake: &Path) -> usize {
+    fs::read_to_string(fake_file(fake, ".n")).map(|s| s.trim().parse().unwrap()).unwrap_or(0)
+}
+
+/// What call `n` (from 1) was given on stdin.
+fn fake_stdin(fake: &Path, n: usize) -> String {
+    fs::read_to_string(fake_file(fake, &format!(".stdin.{n}"))).unwrap()
+}
+
+/// The arguments of call `n` (from 1), one per line.
+fn fake_args(fake: &Path, n: usize) -> String {
+    fs::read_to_string(fake_file(fake, &format!(".args.{n}"))).unwrap()
+}
+
 fn gopola(w: &World, args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .env("GOPOLA_CLAUDE", "/usr/bin/false") // a test that reaches `summarize` must never start the real claude
@@ -87,7 +172,7 @@ fn set_proxy(cmd: &mut Command, proxy: &str) {
 }
 
 fn world_command(w: &World, ollama: &str, model: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gopola"));
+    let mut cmd = bare_gopola();
     cmd.env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
         .env("GOPOLA_OLLAMA", ollama).env("GOPOLA_EMBED_MODEL", model)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
@@ -234,20 +319,17 @@ fn summarize_calls_the_model_once_with_a_digest_and_search_falls_back_to_any_ter
     assert!(out.contains("uploader"), "{out}");
 
     // A stand-in `claude` records its arguments and answers three lines.
-    let fake = w.base.join("fake-claude.sh");
-    let log = w.base.join("fake-claude.log");
-    fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'asked: tighten the uploader retry\\ndone: 21 steps\\nnext: nothing\\n'\n", log.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let fake = fake_claude(&w, &[claude_json("asked: tighten the uploader retry\ndone: 21 steps\nnext: nothing")]);
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_CLAUDE", &fake)
         .env("COPILOT_HOME", w.base.join("copilot")).current_dir(&w.repo).args(["summarize", "abcd", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert_eq!(v["summary"], "asked: tighten the uploader retry\ndone: 21 steps\nnext: nothing");
-    let args = fs::read_to_string(&log).unwrap();
-    assert!(args.contains("--safe-mode") && !args.contains("--bare") && args.contains("--tools\n\n") && args.contains("claude-sonnet-5"), "{args}");
-    assert!(args.contains("1> step 0: tighten the uploader retry") && args.contains("21< Step 20 done."), "digest missing turns: {args}");
-    assert!(args.len() < 16_000, "digest not capped: {}", args.len());
+    let (args, stdin) = (fake_args(&fake, 1), fake_stdin(&fake, 1));
+    assert!(args.contains("--safe-mode") && !args.contains("--bare") && args.contains("--output-format\njson") && args.contains("--tools\n\n") && args.contains("claude-sonnet-5"), "{args}");
+    assert!(stdin.contains("1> step 0: tighten the uploader retry") && stdin.contains("21< Step 20 done.") && stdin.len() < 16_000, "digest missing turns or not capped: {stdin}");
+    assert!(!args.contains("tighten the uploader"), "session text never goes on argv: {args}");
 
     let (_, out, _) = gopola(&w, &["recent"]);
     assert!(out.contains("abcd1234  main  21 turns  0 commits\n  asked: tighten the uploader retry\n  done: 21 steps\n  next: nothing"), "{out}");
@@ -260,6 +342,28 @@ fn summarize_calls_the_model_once_with_a_digest_and_search_falls_back_to_any_ter
     let (_, out, _) = gopola(&w, &["recent"]);
     assert!(out.contains("  done: 21 steps"), "summary lost on --full: {out}");
 
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// Session text goes to the model on stdin; argv holds flags and gopola's own instruction. The model's name is checked
+/// before anything runs.
+#[test]
+fn summarize_sends_the_digest_on_stdin_not_argv() {
+    let w = setup();
+    write_session(&w, "5ae00000-0000-4000-8000-00000000000b", "2026-09-03T10:00:00.000Z", &[("rotate the signing keys", "Rotated.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let fake = fake_claude(&w, &[claude_json("asked: a\ndone: b\nnext: c")]);
+    let (code, _, err) = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(fake_stdin(&fake, 1).contains("rotate the signing keys"));
+    assert!(!fake_args(&fake, 1).contains("rotate the signing keys") && !fake_args(&fake, 1).contains("--json-schema"), "a summary has no schema");
+    assert!(fake_args(&fake, 1).starts_with("-p\n--safe-mode\n--no-session-persistence\n--output-format\njson\n--tools\n\n--model\nclaude-sonnet-5\n--\nStandard input holds a digest"));
+    for bad in ["--dangerously-skip-permissions", "a b", ""] {
+        let (code, _, err) = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0", "--model", bad]));
+        assert_eq!(code, 1, "{bad:?}");
+        assert!(err.contains("is not a model name"), "{err}");
+    }
+    assert_eq!(fake_calls(&fake), 1, "a refused name runs nothing");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -277,7 +381,7 @@ fn a_failed_auto_summary_is_a_row_that_doctor_shows() {
         fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
         Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
     };
-    set_fake("echo 'Not logged in · Please run /login'\nexit 1");
+    set_fake(&format!("echo '{NOT_LOGGED_IN}'\nexit 1"));
     let run = |args: &[&str], input: &str| {
         use std::io::Write;
         let mut child = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(args)
@@ -307,7 +411,7 @@ fn a_failed_auto_summary_is_a_row_that_doctor_shows() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("failed (exit status: 1): Not logged in · Please run /login"), "{:?}", out);
     // A later success: the summary is stored and doctor's line is ok again.
-    set_fake("printf 'asked: a\\ndone: b\\nnext: c\\n'");
+    set_fake(&format!("printf '%s\\n' '{}'", claude_json("asked: a\ndone: b\nnext: c")));
     assert!(run(&["summarize", "--auto", "--final"], &input).status.success());
     let (_, out, _) = gopola(&w, &["doctor"]);
     assert!(out.contains("ok    summarize --auto: no failed run since its last summary"), "{out}");
@@ -354,7 +458,7 @@ fn timeline_file_tools_doctor_and_auto_summary() {
     let hook_input = format!(r#"{{"session_id":"bbbb0002-0000-4000-8000-000000000002","tool_name":"Read","tool_input":{{"file_path":"{lib}"}}}}"#);
     let run_hook = |input: &str| -> String {
         use std::io::Write;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+        let mut child = bare_gopola()
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).current_dir(&w.repo)
             .args(["file", "--hook"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
@@ -377,13 +481,10 @@ fn timeline_file_tools_doctor_and_auto_summary() {
     let (_, out, _) = gopola(&w, &["recent", "--since", "2026-09-02", "--until", "2026-09-03"]);
     assert!(out.contains("last 1 sessions (of 1)") && out.contains("bbbb0002"), "{out}");
 
-    let fake = w.base.join("fake-claude.sh");
-    let counter = w.base.join("calls");
-    fs::write(&fake, format!("#!/bin/sh\necho x >> '{}'\nprintf 'asked: steps\\ndone: 21\\nnext: nothing\\n'\n", counter.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json("asked: steps\ndone: 21\nnext: nothing")]);
     let auto = |input: &str| {
         use std::io::Write;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+        let mut child = bare_gopola()
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_CLAUDE", &fake).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex")).current_dir(&w.repo)
             .args(["summarize", "--auto"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
@@ -392,13 +493,13 @@ fn timeline_file_tools_doctor_and_auto_summary() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "", "auto form prints nothing");
     };
     auto(r#"{"session_id":"aaaa0001-0000-4000-8000-000000000001","stop_hook_active":false}"#);
-    assert!(!counter.exists(), "a 2-turn session must not be summarised");
+    assert_eq!(fake_calls(&fake), 0, "a 2-turn session must not be summarised");
     auto(r#"{"session_id":"bbbb0002-0000-4000-8000-000000000002","stop_hook_active":false}"#);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1, "one call for the 21-turn session");
+    assert_eq!(fake_calls(&fake), 1, "one call for the 21-turn session");
     auto(r#"{"session_id":"bbbb0002-0000-4000-8000-000000000002","stop_hook_active":false}"#);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1, "not again until 20 more turns");
+    assert_eq!(fake_calls(&fake), 1, "not again until 20 more turns");
     auto(r#"{"session_id":"bbbb0002-0000-4000-8000-000000000002","stop_hook_active":true}"#);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1, "never inside a stop-hook continuation");
+    assert_eq!(fake_calls(&fake), 1, "never inside a stop-hook continuation");
     let (_, out, _) = gopola(&w, &["recent", "--since", "2026-09-02"]);
     assert!(out.contains("  done: 21"), "{out}");
 
@@ -455,13 +556,10 @@ fn titles_private_spans_digest_footer_and_final_summary() {
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["days"][0]["titles"][0], "API key rotation");
 
-    let fake = w.base.join("fake-claude.sh");
-    let counter = w.base.join("calls");
-    fs::write(&fake, format!("#!/bin/sh\necho x >> '{}'\nprintf 'asked: keys\\ndone: rotated\\nnext: nothing\\n'\n", counter.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json("asked: keys\ndone: rotated\nnext: nothing")]);
     let run = |args: &[&str], input: &str| {
         use std::io::Write;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+        let mut child = bare_gopola()
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_CLAUDE", &fake).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex")).current_dir(&w.repo)
             .args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
@@ -469,16 +567,16 @@ fn titles_private_spans_digest_footer_and_final_summary() {
     };
     let sid = r#"{"session_id":"cccc0003-0000-4000-8000-000000000003","stop_hook_active":false}"#;
     run(&["summarize", "--auto"], sid);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1, "Stop: first threshold");
+    assert_eq!(fake_calls(&fake), 1, "Stop: first threshold");
     let mut more = fs::read_to_string(&a).unwrap();
     more.push_str(&(vec![prompt("2026-09-04T10:00:00.000Z", "one more", &cwd), reply("2026-09-04T10:00:30.000Z", "Done.", None)].join("\n") + "\n"));
     fs::write(&a, more).unwrap();
     run(&["summarize", "--auto"], sid);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1, "Stop: not yet 20 more");
+    assert_eq!(fake_calls(&fake), 1, "Stop: not yet 20 more");
     run(&["summarize", "--auto", "--final"], sid);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2, "SessionEnd: once more because it grew");
+    assert_eq!(fake_calls(&fake), 2, "SessionEnd: once more because it grew");
     run(&["summarize", "--auto", "--final"], sid);
-    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 2, "SessionEnd again: nothing grew");
+    assert_eq!(fake_calls(&fake), 2, "SessionEnd again: nothing grew");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -509,7 +607,7 @@ fn worktrees_exclusions_reads_redaction_query_timeline_and_search_order() {
     let dx = w.projects.join(ex.to_string_lossy().replace('/', "-")); fs::create_dir_all(&dx).unwrap();
     fs::write(dx.join("ffff0006-0000-4000-8000-000000000006.jsonl"), prompt("2026-09-07T09:00:00.000Z", "hidden work", &ex.to_string_lossy()) + "\n").unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_EXCLUDED_PROJECTS", "secret-proj")
         .env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex")).current_dir(&w.repo).args(["index", "--json"]).output().unwrap();
     assert!(out.status.success());
@@ -539,7 +637,7 @@ fn worktrees_exclusions_reads_redaction_query_timeline_and_search_order() {
     assert!(first.starts_with("2026-09-06"), "date order puts the newest first: {out}");
     let (_, out, _) = gopola(&w, &["search", "changelog", "--project", "all", "--until", "2026-09-06"]);
     assert!(out.starts_with("no matches"), "--until excludes the 06th: {out}");
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("CLAUDE_PROJECT_DIR", &ex)
         .current_dir(&w.repo).args(["recent"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "", "excluded project via CLAUDE_PROJECT_DIR prints nothing");
@@ -600,7 +698,7 @@ fn moved_checkout_keeps_its_history_under_the_new_name() {
 fn a_reader_that_closed_its_end_of_the_pipe_stops_gopola_quietly() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola")).arg("version").stdout(writer).output().unwrap();
+    let out = bare_gopola().arg("version").stdout(writer).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.is_empty(), "as `gopola … | head` once printed: {err}");
 }
@@ -756,14 +854,11 @@ fn a_turn_keeps_every_text_block_and_the_closing_line_is_the_last() {
     // The last turn with text is turn 2; its last record's text is "Block A.\n\nBlock B.", whose first line is shown.
     assert!(out.contains("  < Block A.") && !out.contains("  < Looking first.") && !out.contains("  < I was wrong"), "{out}");
     // The digest that summarize sends shows the closing line.
-    let fake = w.base.join("fake-claude.sh");
-    let log = w.base.join("fake-claude.log");
-    fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", log.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json("asked: a\ndone: b\nnext: c")]);
     let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "7e47"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let args = fs::read_to_string(&log).unwrap();
-    assert!(args.contains("1< Fixed it.") && !args.contains("1< I was wrong"), "{args}");
+    let sent = fake_stdin(&fake, 1);
+    assert!(sent.contains("1< Fixed it.") && !sent.contains("1< I was wrong"), "{sent}");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -1094,8 +1189,8 @@ fn every_embed_error_is_produced_by_a_fixture_or_a_rude_mode() {
             &["ollama answered unexpectedly", "1 embeddings for 2 inputs"]),
         ("Bad", "Rude::HangUp", FakeOllama::start_rude(8, MODEL, Rude::HangUp).url, false, 1,
             &["ollama answered unexpectedly", "Peer disconnected"]),
-        ("Unreachable", "nothing listening (friction)", NO_OLLAMA.to_string(), true, 1,
-            &["ollama not reachable at http://127.0.0.1:9", "friction-failed"]),
+        ("Unreachable", "nothing listening and the ollama that friction starts exits (friction)", NO_OLLAMA.to_string(), true, 1,
+            &["ollama serve exited (exit status: 1) before it answered", "friction-failed"]),
         ("NotAllowed", "an http:// address off this Mac (friction)", "http://0.0.0.0:9".to_string(), true, 1,
             &["is not this Mac", "friction-failed"]),
         ("ModelMissing", "systemone-model-missing.json, Rude::NoDecisionModel", FakeOllama::start_rude(8, MODEL, Rude::NoDecisionModel).url, true, 1,
@@ -1118,7 +1213,13 @@ fn every_embed_error_is_produced_by_a_fixture_or_a_rude_mode() {
             let fw = two_topic_world();
             pressure_scripts(&fw);
             assert!(gopola(&fw, &["index", "--quiet"]).0);
-            let (code, _, err) = friction_at(&fw, url, "sysctl-1", &["--session", "aaaaaaaa"]);
+            // Where nothing answers, friction starts an ollama: here one that exits at once, and never one off this Mac.
+            let mut c = friction_cmd(&fw, url, "sysctl-1", &["--session", "aaaaaaaa"]);
+            c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&fw, "exit 1")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&fw, 75));
+            let (code, _, err) = run_out(c);
+            if *variant == "NotAllowed" {
+                assert!(!fw.base.join("ollama.started").exists(), "{how}: an address off this Mac is never started");
+            }
             let stored: String = rusqlite_open(&fw.db).query_row(
                 "select (select coalesce(group_concat(cmd || ' ' || arg, ' '), '') from usage where cmd like 'friction-%')
                      || ' ' || (select coalesce(group_concat(error, ' '), '') from scores)", [], |r| r.get(0)).unwrap();
@@ -1304,6 +1405,44 @@ fn search_words_flag_is_exactly_the_old_search() {
     let (_, out, _) = gopola_with(&w, &fake.url, MODEL, &["search", "safari", "cookie", "--words"]);
     assert_eq!(out, SAFARI_COOKIE_030);
     assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), 1, "only embed's request: --words asks Ollama nothing");
+}
+
+#[test]
+fn gopola_search_words_never_contacts_ollama() {
+    let w = two_topic_world();
+    gopola(&w, &["index", "--quiet"]);
+    let fake = FakeOllama::start(8, MODEL);
+    assert_eq!(gopola_with(&w, &fake.url, MODEL, &["embed"]).0, 0);
+    let before = fake.requests.load(std::sync::atomic::Ordering::SeqCst);
+    let words = gopola_with(&w, &fake.url, MODEL, &["search", "safari", "cookie", "--words"]);
+    let out = gopola_run(world_command(&w, &fake.url, MODEL).env("GOPOLA_SEARCH", "words").args(["search", "safari", "cookie"]));
+    assert_eq!(out, words, "the variable is exactly --words");
+    assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), before, "no request to Ollama");
+    // --meaning on the command line wins over the variable.
+    let (code, _, err) = gopola_run(world_command(&w, &fake.url, MODEL).env("GOPOLA_SEARCH", "words").args(["search", "safari", "--meaning"]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake.requests.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+    // Anything else is refused, inert.
+    let (code, _, err) = gopola_run(world_command(&w, &fake.url, MODEL).env("GOPOLA_SEARCH", "both\u{1b}[2J").args(["search", "safari"]));
+    assert_eq!(code, 1);
+    assert!(err.contains(r"GOPOLA_SEARCH is 'both\u{1b}[2J'") && !err.contains('\u{1b}'), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn doctor_names_the_model_and_search_settings() {
+    let w = setup();
+    let doctor = |envs: &[(&str, &str)]| {
+        let mut c = world_command(&w, NO_OLLAMA, MODEL);
+        for (k, v) in envs { c.env(k, v); }
+        gopola_run(c.arg("doctor")).1
+    };
+    assert!(doctor(&[]).contains("info  models: friction local (d3 and the classifier, through Ollama); ask local (the reranker); search words and meaning"));
+    let out = doctor(&[("GOPOLA_FRICTION_MODEL", "claude"), ("GOPOLA_ASK_MODEL", "claude:claude-sonnet-5"), ("GOPOLA_SEARCH", "words")]);
+    assert!(out.contains("info  models: friction claude:haiku through your claude login; ask claude:claude-sonnet-5 through your claude login; search words only"), "{out}");
+    let out = doctor(&[("GOPOLA_ASK_MODEL", "--yolo")]);
+    assert!(out.contains("fix   GOPOLA_ASK_MODEL: '--yolo' is not local, claude or claude:<model>"), "{out}");
+    fs::remove_dir_all(&w.base).unwrap();
 }
 
 #[test]
@@ -1795,7 +1934,7 @@ fn a_multibyte_id_or_time_prints_without_a_panic() {
     }
     // `file --hook` cuts the time in its own line (src/insight.rs:140).
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let mut child = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).current_dir(&w.repo)
         .args(["file", "--hook"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped()).spawn().unwrap();
@@ -2098,7 +2237,7 @@ fn two_clones_of_one_repo_are_two_projects() {
     }
     assert!(gopola(&w, &["index"]).0);
     let from = |dir: &Path| {
-        let out = Command::new(env!("CARGO_BIN_EXE_gopola")).env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
+        let out = bare_gopola().env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
             .env("GOPOLA_OLLAMA", NO_OLLAMA).current_dir(dir).args(["recent"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).to_string()
     };
@@ -2186,7 +2325,7 @@ fn import_files_a_cloud_transcript_from_a_branch_or_a_file_under_this_repo() {
     let other = w.base.join("repos").join("other-app");
     fs::create_dir_all(&other).unwrap();
     git(&other, &["init", "-q"]);
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola")).env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
+    let out = bare_gopola().env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
         .env("GOPOLA_OLLAMA", NO_OLLAMA).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex")).current_dir(&other).args(["import", &w.base.join("t.jsonl").to_string_lossy()]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("imported cloud-00 into other-app"), "{out:?}");
     for _ in 0..2 {
@@ -3000,7 +3139,7 @@ fn codex_title_skips_sessions_indexed_as_nothing() {
     fs::write(&f, fs::read_to_string(&f).unwrap().replacen(r#""source":"exec""#, r#""source":"subagent""#, 1)).unwrap();
     let entry = |id: &str, name: &str| serde_json::json!({"id": id, "thread_name": name, "updated_at": "2026-03-02T10:00:30Z"}).to_string() + "\n";
     fs::write(w.base.join("codex/session_index.jsonl"), entry(CX_TUI, "Hidden Zebra Plan") + &entry(CX_FORK, "Subagent Walrus Work")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_EXCLUDED_PROJECTS", "demo-app")
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .current_dir(&w.repo).args(["index"]).output().unwrap();
@@ -4087,7 +4226,7 @@ fn doctor_reports_codex() {
 /// `gopola copilot-hook` as Copilot runs it: the session's cwd on stdin, `parent_args` standing in for the `ps` lookup.
 fn copilot_hook(w: &World, db: &Path, parent_args: &str) -> (i32, String) {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let mut child = bare_gopola()
         .env("GOPOLA_DB", db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .env("GOPOLA_COPILOT_PARENT_ARGS", parent_args).current_dir(&w.repo).arg("copilot-hook")
@@ -4132,7 +4271,7 @@ fn copilot_hook_gives_recent_as_context() {
 fn copilot_hook_reads_all_of_its_stdin_in_prompt_runs() {
     use std::io::Write;
     let w = setup();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let mut child = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .env("GOPOLA_COPILOT_PARENT_ARGS", "copilot -p brief").current_dir(&w.repo).arg("copilot-hook")
@@ -4195,7 +4334,8 @@ fn copilot_hook_reads_its_parent_through_ps() {
     std::os::unix::fs::symlink("/bin/sh", &copilot).unwrap();
     let script = format!("{} copilot-hook; true", env!("CARGO_BIN_EXE_gopola"));
     let run = |flag: &str| {
-        let mut child = Command::new(&copilot).args(["-c", &script, flag])
+        let mut shim = Command::new(&copilot);
+        let mut child = scrub(&mut shim).args(["-c", &script, flag])
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
             .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
             .env_remove("GOPOLA_COPILOT_PARENT_ARGS").current_dir(&w.repo)
@@ -4217,7 +4357,7 @@ fn codex_start(w: &World, source: &str) -> serde_json::Value {
 /// `gopola codex-hook` as Codex runs it: `input` on stdin, `parent_args` standing in for the `ps` lookup.
 fn codex_hook(w: &World, db: &Path, parent_args: &str, input: &serde_json::Value) -> (i32, String) {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let mut child = bare_gopola()
         .env("GOPOLA_DB", db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .env("GOPOLA_CODEX_PARENT_ARGS", parent_args).current_dir(&w.repo).arg("codex-hook")
@@ -4422,7 +4562,7 @@ fn codex_hook_install_names_the_path_it_cannot_write() {
 fn codex_hook_reads_all_of_stdin() {
     use std::io::Write;
     let w = setup();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let mut child = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .env("GOPOLA_CODEX_PARENT_ARGS", "codex exec say hi").current_dir(&w.repo).arg("codex-hook")
@@ -4451,7 +4591,8 @@ fn codex_hook_reads_its_parent_through_ps() {
         fs::write(scripts.join(name), format!("{} codex-hook\ntrue\n", env!("CARGO_BIN_EXE_gopola"))).unwrap();
     }
     let run = |sub: &str| {
-        let mut child = Command::new(&codex).arg(sub)
+        let mut shim = Command::new(&codex);
+        let mut child = scrub(&mut shim).arg(sub)
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
             .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
             .env_remove("GOPOLA_CODEX_PARENT_ARGS").current_dir(&scripts)
@@ -4653,13 +4794,10 @@ fn summarize_redacts_what_it_sends_to_the_model() {
     ].join("\n") + "\n").unwrap();
     commit_at(&w.repo, &format!("publish with {token}"), "2026-09-03T10:00:08+00:00");
     assert!(gopola(&w, &["index", "--quiet"]).0);
-    let fake = w.base.join("fake-claude.sh");
-    let log = w.base.join("fake-claude.log");
-    fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", log.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json("asked: a\ndone: b\nnext: c")]);
     let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let sent = fs::read_to_string(&log).unwrap();
+    let sent = fake_stdin(&fake, 1);
     assert!(sent.contains("publish with [redacted:github-token]") && !sent.contains(&token), "{sent}");
     fs::remove_dir_all(&w.base).unwrap();
 }
@@ -4673,17 +4811,14 @@ fn an_auto_summary_with_no_time_left_in_the_hook_makes_no_call() {
     let turns: Vec<(String, String)> = (0..21).map(|i| (format!("step {i}"), format!("Step {i} done."))).collect();
     let pairs: Vec<(&str, &str)> = turns.iter().map(|(p, r)| (p.as_str(), r.as_str())).collect();
     write_session(&w, id, "2026-09-03T10:00:00.000Z", &pairs);
-    let fake = w.base.join("fake-claude.sh");
-    let ran = w.base.join("fake-claude.ran");
-    fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\nprintf 'asked: a\\ndone: b\\nnext: c\\n'\n", ran.display())).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json("asked: a\ndone: b\nnext: c")]);
     let mut child = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).env("GOPOLA_HOOK_BUDGET_SECS", "10")
         .args(["summarize", "--auto", "--final"])
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!(r#"{{"session_id":"{id}"}}"#).as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
-    assert!(!ran.exists(), "the model was called");
+    assert_eq!(fake_calls(&fake), 0, "the model was called");
     let c = rusqlite_open(&w.db);
     let row: String = c.query_row("select arg from usage where cmd = 'summarize-failed'", [], |r| r.get(0)).unwrap();
     assert!(row.starts_with(&format!("{id}: ")) && row.contains("not enough time left in the hook"), "{row}");
@@ -4701,6 +4836,54 @@ fn the_test_helpers_never_start_a_real_claude() {
     let (code, _, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["summarize", "5ae0"]);
     assert!(code != 0 && err.contains("/usr/bin/false failed"), "gopola_with: {err}");
     fs::remove_dir_all(&w.base).unwrap();
+    // The launcher keeps the owner's model and search settings out of every test, and no test can start a real
+    // ollama or read the real memory.
+    let envs: std::collections::HashMap<String, Option<String>> = bare_gopola().get_envs()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+    for var in ["GOPOLA_FRICTION_MODEL", "GOPOLA_ASK_MODEL", "GOPOLA_SEARCH"] {
+        assert_eq!(envs.get(var), Some(&None), "{var} is removed");
+    }
+    assert_eq!(envs["GOPOLA_CLAUDE"].as_deref(), Some("/usr/bin/false"));
+    assert_eq!(envs["GOPOLA_OLLAMA_BIN"].as_deref(), Some("/nonexistent/ollama"));
+    assert_eq!(envs["GOPOLA_MEMORY_PRESSURE"].as_deref(), Some("/nonexistent/memory_pressure"));
+    // Every gopola the suite starts goes through it.
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cli.rs")).unwrap();
+    assert_eq!(src.matches(concat!("Command::new(env!(", "\"CARGO_BIN_EXE_gopola\"))")).count(), 1, "one launcher");
+}
+
+/// The stand-in is what every later claude test reads its evidence from: it must keep each call's arguments and stdin
+/// apart, answer in order, and repeat the last answer.
+#[test]
+fn the_stand_in_claude_records_each_call_and_answers_in_order() {
+    use std::io::Write;
+    let w = setup();
+    let fake = fake_claude(&w, &[claude_json("first"), claude_json("second")]);
+    assert_eq!(fake_calls(&fake), 0);
+    let mut printed = Vec::new();
+    for (args, stdin) in [(["-p", "one"], "stdin one"), (["-p", "two"], "stdin two"), (["-p", "three"], "stdin three")] {
+        let mut child = Command::new(&fake).args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        printed.push(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap());
+    }
+    assert_eq!(fake_calls(&fake), 3);
+    assert_eq!((fake_args(&fake, 2).as_str(), fake_stdin(&fake, 2).as_str()), ("-p\ntwo\n", "stdin two"));
+    assert_eq!(fake_stdin(&fake, 3), "stdin three");
+    let results: Vec<&str> = printed.iter().map(|v| v["result"].as_str().unwrap()).collect();
+    assert_eq!(results, ["first", "second", "second"]);
+    assert_eq!(printed[0]["is_error"], false);
+    assert_eq!(printed[0]["modelUsage"]["claude-haiku-5-5"]["costUSD"], 0.0125);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A test that must know the address before the run starts (a run that starts its own server on it) gets a fake there.
+#[test]
+fn a_fake_ollama_can_be_started_at_a_given_address() {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let fake = FakeOllama::start_at(&addr, 8, MODEL);
+    assert_eq!(fake.url, format!("http://{addr}"));
+    assert!(std::net::TcpStream::connect(&addr).is_ok());
 }
 
 /// The data folder and the embedding model come from the environment, which a script can set from text it read.
@@ -4716,6 +4899,18 @@ fn values_from_the_environment_print_inert() {
         assert!(!text.contains(HIDDEN) && text.contains(r"x\u{1b}[2J\u{202e}\u{200b}\u{e0100}y"), "{args:?}: {text:?}");
     }
     fs::remove_dir_all(&w.base).unwrap();
+    // The programs that friction runs come from the environment too: where Ollama cannot be started, the skip reason
+    // is said on stderr and holds no raw hidden character.
+    let fw = score_world();
+    let dir = fw.base.join(H);
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(memory_script(&fw, 75), dir.join("memory_pressure")).unwrap();
+    let mut c = friction_cmd(&fw, &format!("http://{}", free_address()), "sysctl-1", &["--session", "aaaaaaaa"]);
+    c.env("GOPOLA_OLLAMA_BIN", dir.join("ollama")).env("GOPOLA_MEMORY_PRESSURE", dir.join("memory_pressure"));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("friction skipped: ollama is not installed") && !err.contains(HIDDEN), "{err:?}");
+    fs::remove_dir_all(&fw.base).unwrap();
 }
 
 /// `recent` is what a session starts with: a title or a branch with a newline must not start a line of its own.
@@ -4737,9 +4932,7 @@ fn summarize_import_and_errors_print_inert() {
     let w = setup();
     write_session(&w, "5ae00000-0000-4000-8000-000000000001", "2026-09-03T10:00:00.000Z", &[("plan it", "Planned.")]);
     assert!(gopola(&w, &["index", "--quiet"]).0);
-    let fake = w.base.join("fake-claude.sh");
-    fs::write(&fake, format!("#!/bin/sh\nprintf 'asked: %s\\ndone: b\\nnext: c\\n' '{H}'\n")).unwrap();
-    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let fake = fake_claude(&w, &[claude_json(&format!("asked: {H}\ndone: b\nnext: c"))]);
     let out = world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).args(["summarize", "5ae0"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && !text.contains(HIDDEN) && text.contains(r"x\u{1b}[2J"), "{text:?}");
@@ -4925,6 +5118,57 @@ fn ask_without_the_model_prints_the_setup_command() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+/// Claude mode answers only against a measured not-found threshold (haiku's is 0.85), and refuses before any search or
+/// call when the model has none.
+#[cfg(target_os = "macos")]
+#[test]
+fn ask_with_claude_scores_hits_then_the_cited_turns_sentences() {
+    let w = setup();
+    write_session(&w, "cccccccc-0000-0000-0000-000000000003", "2026-10-11T10:00:00.000Z",
+        &[("which port should the walk server use?", WALK_REPLY), ("what did we eat", "Pancakes.")]);
+    assert!(gopola(&w, &["index", "--quiet"]).0);
+    let ask = |fake: &Path, extra: &[&str]| gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", fake).env("GOPOLA_SEARCH", "words")
+        .args(["ask", WALK_QUESTION]).args(extra));
+    // Hits over 0.85: the second call scores the cited turn's sentences, and the best one is the answer.
+    let fake = fake_claude(&w, &[batch_answer(&[0.97]), batch_answer(&[0.3, 0.92, 0.1])]);
+    let (code, out, err) = ask(&fake, &["--model", "claude"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("cccccccc:1  ") && out.contains("8095"), "{out}");
+    assert!(err.contains("claude-haiku-5-5: 2 calls"), "{err}");
+    assert_eq!(fake_calls(&fake), 2);
+    // With vectors in the index, GOPOLA_SEARCH=words still means that the search sends Ollama no request.
+    let ollama = FakeOllama::start(8, MODEL);
+    assert_eq!(gopola_with(&w, &ollama.url, MODEL, &["embed"]).0, 0);
+    let sent = ollama.requests.load(std::sync::atomic::Ordering::SeqCst);
+    let fake = fake_claude(&w, &[batch_answer(&[0.97]), batch_answer(&[0.3, 0.92, 0.1])]);
+    let (code, out, err) = gopola_run(world_command(&w, &ollama.url, MODEL).env("GOPOLA_CLAUDE", &fake).env("GOPOLA_SEARCH", "words")
+        .args(["ask", WALK_QUESTION, "--model", "claude"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("cccccccc:1  "), "{out}");
+    assert_eq!(ollama.requests.load(std::sync::atomic::Ordering::SeqCst), sent, "ask searched by words only: no request to Ollama");
+    // GOPOLA_ASK_MODEL does what --model does; --json names the setting.
+    let fake = fake_claude(&w, &[batch_answer(&[0.97]), batch_answer(&[0.3, 0.92, 0.1])]);
+    let (code, out, err) = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_CLAUDE", &fake).env("GOPOLA_SEARCH", "words")
+        .env("GOPOLA_ASK_MODEL", "claude").args(["ask", WALK_QUESTION, "--json"]));
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["model"].as_str(), Some("claude:haiku"), "{out}");
+    // A top hit under 0.85 is not found after one call.
+    let fake = fake_claude(&w, &[batch_answer(&[0.5])]);
+    let (code, out, err) = ask(&fake, &["--model", "claude"]);
+    assert_eq!((code, out.trim()), (0, "not found"), "{err}");
+    assert_eq!(fake_calls(&fake), 1);
+    // A model with no measured threshold is refused before anything runs, and --model local wins over the setting.
+    let fake = fake_claude(&w, &[batch_answer(&[0.97])]);
+    let (code, _, err) = ask(&fake, &["--model", "claude:claude-sonnet-5-5"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("no not-found threshold is measured for claude:claude-sonnet-5-5") && err.contains("gopola eval ask --model claude:claude-sonnet-5-5"), "{err}");
+    let (code, _, err) = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_ASK_MODEL", "claude").args(["ask", WALK_QUESTION, "--model", "local"]));
+    assert!(code == 1 && err.contains("gopola ask --setup"), "local mode asks for the reranker: {err}");
+    assert_eq!(fake_calls(&fake), 0);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
 /// `--setup` among question words is refused before anything downloads. The proxy variables point at a closed port, so
 /// a run that did start the download would fail at once with exit 1, never fetch 639 MB.
 #[cfg(target_os = "macos")]
@@ -5026,7 +5270,7 @@ fn ask_searches_all_projects_unless_one_is_given() {
     fs::create_dir_all(&other).unwrap();
     git(&other, &["init", "-q"]);
     let ask = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+        let out = bare_gopola()
             .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
             .current_dir(&other).args(args).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
@@ -5044,7 +5288,7 @@ fn ask_searches_all_projects_unless_one_is_given() {
 #[ignore = "needs the reranker: GOPOLA_TEST_RERANKER=<gguf> cargo test --release -- --ignored"]
 fn ask_prints_an_escape_sequence_inert() {
     let w = walk_server_world("Use port \u{1b}[2J8095 for the walk server.");
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .current_dir(&w.repo).args(["ask", WALK_QUESTION]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
@@ -5158,6 +5402,20 @@ fn eval_ask_refuses_when_meaning_search_is_off() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn eval_ask_refuses_words_only_search() {
+    let (w, dir) = eval_world();
+    let fake = FakeOllama::start(8, MODEL);
+    let (code, _, err) = gopola_with(&w, &fake.url, MODEL, &["embed"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_SEARCH", "words")
+        .args(["eval", "ask", "--dir"]).arg(&dir));
+    assert_eq!(code, 1);
+    assert!(err.contains("eval ask measures words and meaning together: unset GOPOLA_SEARCH"), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn eval_ask_refuses_without_vectors() {
     let (w, dir) = eval_world();
     let fake = FakeOllama::start(8, MODEL);
@@ -5175,6 +5433,100 @@ fn eval_ask_needs_a_dir() {
     let (code, out, err) = gopola_with(&w, NO_OLLAMA, MODEL, &["eval", "ask"]);
     assert_eq!((code, out.as_str()), (1, ""), "{err}");
     assert!(err.contains("eval ask needs --dir <eval folder>"), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A stand-in `claude` that scores every item it is sent 0.5, whatever the count (`"id":` occurs once per item: an
+/// item's text is a JSON string, where a quote is `\"`).
+#[cfg(target_os = "macos")]
+const SCORE_HALF: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$0.args"
+n=$(grep -o '"id":' | wc -l | tr -d ' ')
+awk -v n="$n" 'BEGIN { s = ""; t = ""; for (i = 1; i <= n; i++) { s = s (i > 1 ? "," : "") "{\\\"id\\\":" i ",\\\"score\\\":0.5}"; t = t (i > 1 ? "," : "") "{\"id\":" i ",\"score\":0.5}" } printf "{\"is_error\":false,\"result\":\"[%s]\",\"structured_output\":{\"scores\":[%s]},\"total_cost_usd\":0.01,\"modelUsage\":{\"claude-haiku-5-5\":{\"inputTokens\":10,\"outputTokens\":5}}}\n", s, t }'
+"#;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn eval_ask_with_claude_needs_no_reranker_and_names_the_model_and_usage() {
+    use std::os::unix::fs::PermissionsExt;
+    let (w, dir) = eval_world();
+    let fake = w.base.join("score-half.sh");
+    fs::write(&fake, SCORE_HALF).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!w.base.join(RERANKER_FILE).exists(), "no reranker in this world");
+    let ollama = FakeOllama::start(8, MODEL);
+    assert_eq!(gopola_with(&w, &ollama.url, MODEL, &["embed"]).0, 0);
+    let run = |extra: &[&str]| gopola_run(world_command(&w, &ollama.url, MODEL).env("GOPOLA_CLAUDE", &fake)
+        .args(["eval", "ask", "--dir"]).arg(&dir).args(["--model", "claude"]).args(extra));
+    let (code, out, err) = run(&[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.lines().next().unwrap().contains("scored by claude:haiku (claude-haiku-5-5)"), "{out}");
+    assert!(out.trim_end().lines().last().unwrap().starts_with("claude-haiku-5-5: "), "{out}");
+    let args = fs::read_to_string(w.base.join("score-half.sh.args")).unwrap();
+    assert!(args.contains("\n--json-schema\n{\"type\":\"object\"") && args.contains("\n--system-prompt\nStandard input holds a JSON object")
+        && args.ends_with("\nScore the items on stdin.\n"), "{args}");
+    let (code, json, err) = run(&["--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["model"], "claude:haiku");
+    assert!(v["usage"]["calls"].as_u64().unwrap() >= v["phrasings"].as_u64().unwrap(), "one hits call per phrasing at least: {v}");
+    for text in [&out, &json] {
+        assert!(!text.contains("8095") && !text.contains("Pancakes"), "{text}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn eval_ask_with_claude_counts_the_items_that_have_no_score() {
+    use std::os::unix::fs::PermissionsExt;
+    let (w, dir) = eval_world();
+    // The hits are scored; every sentences call gets an answer that is not the scores.
+    let fake = w.base.join("score-hits-only.sh");
+    let scoring = SCORE_HALF.strip_prefix("#!/bin/sh\n").unwrap();
+    fs::write(&fake, format!("#!/bin/sh\ncase \"$*\" in *\"each one sentence of the turn\"*) cat > /dev/null; \
+        echo '{{\"is_error\":false,\"result\":\"no\",\"structured_output\":{{\"scores\":[]}}}}'; exit 0;; esac\n{scoring}")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let ollama = FakeOllama::start(8, MODEL);
+    assert_eq!(gopola_with(&w, &ollama.url, MODEL, &["embed"]).0, 0);
+    let run = |extra: &[&str]| gopola_run(world_command(&w, &ollama.url, MODEL).env("GOPOLA_CLAUDE", &fake)
+        .args(["eval", "ask", "--dir"]).arg(&dir).args(["--model", "claude"]).args(extra));
+    let (code, json, err) = run(&["--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let (hits, sentences) = (v["unscored"]["hits"].as_u64().unwrap(), v["unscored"]["sentences"].as_u64().unwrap());
+    assert!(sentences > 0 && hits == 0, "{v}");
+    let (code, out, err) = run(&[]);
+    assert_eq!(code, 0, "{err}");
+    let line = out.lines().find(|l| l.contains("had no score")).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.starts_with(&format!("{hits} hits and {sentences} sentences had no score")), "{line}");
+    assert!(out.trim_end().lines().last().unwrap().starts_with("claude-haiku-5-5: "), "the usage line stays last: {out}");
+    for text in [&out, &json] {
+        assert!(!text.contains("8095") && !text.contains("Pancakes"), "{text}");
+    }
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn eval_ask_with_claude_names_where_it_stopped_and_what_it_had_spent() {
+    use std::os::unix::fs::PermissionsExt;
+    let (w, dir) = eval_world();
+    // The first call scores; every later one finds no login.
+    let fake = w.base.join("score-then-fail.sh");
+    let scoring = SCORE_HALF.strip_prefix("#!/bin/sh\n").unwrap();
+    fs::write(&fake, format!("#!/bin/sh\nn=$(cat \"$0.n\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$0.n\"\n\
+        if [ $n -gt 1 ]; then cat > /dev/null; echo '{NOT_LOGGED_IN}'; exit 1; fi\n{scoring}")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let ollama = FakeOllama::start(8, MODEL);
+    assert_eq!(gopola_with(&w, &ollama.url, MODEL, &["embed"]).0, 0);
+    let (code, out, err) = gopola_run(world_command(&w, &ollama.url, MODEL).env("GOPOLA_CLAUDE", &fake)
+        .args(["eval", "ask", "--dir"]).arg(&dir).args(["--model", "claude"]));
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.contains("failed (exit status: 1): Not logged in · Please run /login"), "{err}");
+    let stopped = err.lines().find(|l| l.starts_with("eval ask stopped at ")).unwrap_or_else(|| panic!("{err}"));
+    assert!(stopped.contains(" exact; spent so far: claude-haiku-5-5: 1 call,"), "{stopped}");
+    assert!(!stopped.contains("8095") && !stopped.contains("Pancakes"), "no turn text: {stopped}");
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -5197,6 +5549,7 @@ fn eval_ask_prints_no_turn_text() {
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!((v["phrasings"].clone(), v["questions"].clone()), (4.into(), 2.into()), "{json}");
     assert_eq!(v["non_turn"]["not_found"]["sets"]["all"]["invented_refs"], 0, "{json}");
+    assert_eq!((v["model"].as_str(), v["usage"].is_null()), (Some("local"), true), "{json}");
     assert_eq!(v["rows"].as_array().unwrap().len(), 4, "{json}");
     for text in [&out, &json] {
         assert!(!text.contains("8095") && !text.contains("Pancakes"), "{text}");
@@ -5242,7 +5595,7 @@ fn friction_world() -> World {
 /// `gopola friction <args>`. The labels commands never read the Mac's memory pressure; a sysctl that does not
 /// exist means that no friction test could.
 fn friction(w: &World, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA)
         .env("GOPOLA_SYSCTL", w.base.join("no-sysctl"))
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
@@ -5519,7 +5872,7 @@ fn pressure_scripts(w: &World) {
 
 /// `gopola friction` against `url`, with the pressure script `sysctl` (a file name in `w.base`).
 fn friction_cmd(w: &World, url: &str, sysctl: &str, args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_gopola"));
+    let mut c = bare_gopola();
     c.env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
         .env("GOPOLA_OLLAMA", url).env("GOPOLA_EMBED_MODEL", MODEL).env("GOPOLA_SYSCTL", w.base.join(sysctl))
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
@@ -5600,6 +5953,400 @@ fn session_scores_only_filtered_typed_prompts() {
     // -n cuts the list.
     let (_, out, _) = friction_at(&w, &fake.url, "sysctl-1", &["--session", "aaaaaaaa", "-n", "2"]);
     assert_eq!(out.lines().count(), 3, "two prompts and the classifier line: {out}");
+    // A local run's listing names no Claude model and carries no usage.
+    let v = listing(&w, &fake.url, &[]);
+    assert_eq!((v["model"].as_str(), v["usage"].is_null(), v["prompts"][0]["claude"].is_null()), (Some("local"), true, true), "{v}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The answer the stand-in gives for a batch of `n` prompts, each scored `s[i]`.
+fn batch_answer(s: &[f64]) -> String {
+    let list: Vec<serde_json::Value> = s.iter().enumerate().map(|(i, s)| serde_json::json!({"id": i + 1, "score": s})).collect();
+    claude_scored(serde_json::Value::from(list))
+}
+
+#[test]
+fn friction_with_claude_sends_prompts_as_json_on_stdin() {
+    let w = score_world();
+    let fake = fake_claude(&w, &[batch_answer(&[0.1, 0.9, 0.05, 0.2, 0.3])]);
+    let (code, out, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-4", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake_calls(&fake), 1, "five prompts are one call");
+    let args = fake_args(&fake, 1);
+    assert!(args.contains("--model\nhaiku\n--json-schema\n{\"type\":\"object\"") && args.contains("\n--system-prompt\nStandard input holds a JSON object")
+        && args.ends_with("\nScore the items on stdin.\n"), "the scoring form: {args}");
+    for words in ["Is the developer correcting the AI assistant", "Score 1 when: The developer corrects or pushes back on the assistant.",
+                  "Score 0 when: A new request, an answer, an approval or a question, with no correction."] {
+        assert!(args.contains(words), "d3's question, word for word: {args}");
+    }
+    assert!(!args.contains("that is wrong, I told you"), "no prompt on argv: {args}");
+    let sent: serde_json::Value = serde_json::from_str(&fake_stdin(&fake, 1)).unwrap();
+    assert_eq!(sent["items"][1], serde_json::json!({"id": 2, "text": "that is wrong, I told you to run the tests"}));
+    assert_eq!(sent["items"].as_array().unwrap().len(), 5);
+    // Memory pressure 4 stops a local run; nothing local loads here, so it does not apply.
+    let rows: Vec<(i64, Option<f64>)> = rusqlite_open(&w.db).prepare("select n, score from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    assert_eq!(rows, vec![(1, Some(0.1)), (2, Some(0.9)), (5, Some(0.05)), (7, Some(0.2)), (8, Some(0.3))]);
+    assert_eq!(score_rows(&w), vec![], "no d3 score");
+    assert_eq!(outcome_rows(&w), vec![("friction-scored".to_string(), format!("{FA}: 5 scored, 0 rejected by claude-haiku-5-5 in 1 calls"), 5)]);
+    assert!(out.starts_with("0.90  claude:haiku  aaaaaaaa:2"), "{out}");
+    assert!(out.ends_with("scored by claude:haiku alone (no classifier); this run: claude-haiku-5-5: 1 call, 1200 input tokens (9000 read from cache, 0 written), 40 output tokens, $0.0125 by the CLI's estimate\n"), "{out}");
+    // Rescoring an unchanged session makes no call; GOPOLA_FRICTION_MODEL does what --model did.
+    let (code, out, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa"]).env("GOPOLA_CLAUDE", &fake).env("GOPOLA_FRICTION_MODEL", "claude"));
+    assert_eq!((code, fake_calls(&fake)), (0, 1), "{err}");
+    assert!(out.ends_with("this run made no call\n"), "{out}");
+    // --json names the model and the usage.
+    let v = listing_with(&w, &fake, &["--model", "claude"]);
+    assert_eq!((v["model"].as_str(), v["prompts"][0]["claude"].as_f64(), v["prompts"][0]["d3"].is_null()), (Some("claude:haiku"), Some(0.9), true), "{v}");
+    assert_eq!(v["usage"]["calls"], 0, "this run made no call: {v}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The model sometimes puts a code fence around the text it answers in; the scores are read from `structured_output`,
+/// where the CLI has already checked the shape, never from that text.
+#[test]
+fn friction_with_claude_reads_the_structured_scores_not_the_result_text() {
+    let w = score_world();
+    let mut v: serde_json::Value = serde_json::from_str(&batch_answer(&[0.1, 0.9, 0.05, 0.2, 0.3])).unwrap();
+    v["result"] = "```json\n[{\"id\": 1, \"score\": 0.5}]\n```".into();
+    let fake = fake_claude(&w, &[v.to_string()]);
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (0, 1), "{err}");
+    let rows: Vec<(i64, Option<f64>)> = rusqlite_open(&w.db).prepare("select n, score from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    assert_eq!(rows, vec![(1, Some(0.1)), (2, Some(0.9)), (5, Some(0.05)), (7, Some(0.2)), (8, Some(0.3))]);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_malformed_batch_is_asked_again_one_prompt_at_a_time() {
+    let w = score_world();
+    let one = |s: f64| batch_answer(&[s]);
+    let fake = fake_claude(&w, &[claude_json("I cannot help with that."), one(0.1), one(0.9), batch_answer(&[]), one(0.2), one(0.3)]);
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake_calls(&fake), 6, "the batch, then each of the five prompts");
+    let rows: Vec<(i64, Option<f64>, Option<String>)> = rusqlite_open(&w.db).prepare("select n, score, error from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect();
+    assert_eq!(rows[2], (5, None, Some("claude-haiku-5-5's answer: 0 scores for 1 items".to_string())), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.2.as_deref().is_some_and(|e| e.contains("cannot help"))), "the answer's text is never stored");
+    assert_eq!(outcome_rows(&w)[0].1, format!("{FA}: 4 scored, 1 rejected by claude-haiku-5-5 in 6 calls"));
+    // The refused prompt is not asked again while its text is the same.
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (0, 6), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_failed_call_in_the_one_at_a_time_retry_keeps_the_answers_already_paid_for() {
+    let w = score_world();
+    let one = |s: f64| batch_answer(&[s]);
+    let logged_out = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#.to_string();
+    let fake = fake_claude(&w, &[claude_json("I cannot help with that."), one(0.1), one(0.9), logged_out]);
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (1, 6), "{err}"); // the batch, four single calls (the last two fail) and the control call
+    assert!(err.contains("Not logged in"), "{err}");
+    let rows: Vec<(i64, Option<f64>)> = rusqlite_open(&w.db).prepare("select n, score from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    assert_eq!(rows, vec![(1, Some(0.1)), (2, Some(0.9))], "the two answers that landed are kept");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_prompt_whose_answer_the_cli_gives_up_on_is_marked_not_a_failed_run_forever() {
+    // A prompt that steers the model off the schema: the CLI gives up (`error_max_structured_output_retries`, is_error,
+    // exit 1). Only that prompt may be lost; the rest of the session is scored and a later run does not ask again.
+    use std::os::unix::fs::PermissionsExt;
+    let w = score_world();
+    let fake = w.base.join("poison-claude.sh");
+    fs::write(&fake, concat!(
+        "#!/bin/sh\nin=$(cat)\necho x >> \"$0.calls\"\n",
+        "case \"$in\" in *\"that is wrong\"*) echo '{\"type\":\"result\",\"subtype\":\"error_max_structured_output_retries\",\"is_error\":true,\"total_cost_usd\":0.001}'; exit 1;; esac\n",
+        "n=$(printf '%s' \"$in\" | grep -o '\"id\":' | wc -l | tr -d ' ')\nlist=''; i=1\n",
+        "while [ \"$i\" -le \"$n\" ]; do list=\"$list${list:+,}{\\\"id\\\":$i,\\\"score\\\":0.5}\"; i=$((i+1)); done\n",
+        "printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"scores\":[%s]},\"modelUsage\":{\"claude-haiku-5-5\":{}}}\\n' \"$list\"\n",
+    )).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = || fs::read_to_string(w.base.join("poison-claude.sh.calls")).map_or(0, |s| s.lines().count());
+    let (code, out, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 0, "one hostile prompt fails the whole run: {err}");
+    // The calls that the CLI gave up on were paid for: the usage line counts every call that the stand-in saw.
+    assert!(out.contains(&format!(": {} calls, ", calls())), "{out}");
+    let rows: Vec<(i64, Option<f64>, Option<String>)> = rusqlite_open(&w.db).prepare("select n, score, error from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect();
+    assert_eq!(rows.iter().filter(|r| r.1 == Some(0.5)).count(), 4, "{rows:?}");
+    assert!(rows.iter().any(|r| r.0 == 2 && r.1.is_none() && r.2.is_some()), "{rows:?}");
+    let before = calls();
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, calls()), (0, before), "the marked prompt is not asked again: {err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A stand-in `claude` that counts its calls and fails (exit 1, an `is_error` envelope with an `api_error` that gopola
+/// does not name) on any call whose stdin holds `hostile`; every other call scores each item 0.5.
+fn claude_failing_on(w: &World, hostile: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = w.base.join("hostile-claude.sh");
+    fs::write(&fake, format!(concat!(
+        "#!/bin/sh\nin=$(cat)\necho x >> \"$0.calls\"\n",
+        "case \"$in\" in *\"{hostile}\"*) echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error\":\"some_other_failure\",\"result\":\"x\"}}'; exit 1;; esac\n",
+        "n=$(printf '%s' \"$in\" | grep -o '\"id\":' | wc -l | tr -d ' ')\nlist=''; i=1\n",
+        "while [ \"$i\" -le \"$n\" ]; do list=\"$list${{list:+,}}{{\\\"id\\\":$i,\\\"score\\\":0.5}}\"; i=$((i+1)); done\n",
+        "printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"scores\":[%s]}},\"modelUsage\":{{\"claude-haiku-5-5\":{{}}}}}}\\n' \"$list\"\n",
+    ), hostile = hostile)).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
+#[test]
+fn a_prompt_that_makes_its_call_fail_is_marked_once_another_prompt_of_its_chunk_answers() {
+    // The failure is not one that gopola names, so the prompt alone is lost: the batch and the hostile prompt's own call
+    // fail, the other four are scored, the hostile one is marked, and a second run asks nothing. The hostile prompt is
+    // the second of the chunk, then the first: its failure waits for an answer, and is marked when one comes.
+    let calls_made = 6; // the batch, then each of the five prompts
+    for hostile_n in [2, 1] {
+        let w = score_world();
+        if hostile_n == 1 {
+            let c = rusqlite_open(&w.db);
+            c.execute("update turns set prompt = 'that is wrong, again' where n = 1", []).unwrap();
+            c.execute("update turns set prompt = 'a plain request' where n = 2", []).unwrap();
+        }
+        let fake = claude_failing_on(&w, "that is wrong");
+        let calls = || fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+        let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+        assert_eq!((code, calls()), (0, calls_made), "hostile prompt {hostile_n}: {err}");
+        let rows: Vec<(i64, Option<f64>, bool)> = rusqlite_open(&w.db).prepare("select n, score, error is not null from scores where model = 'claude:haiku' order by n").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().flatten().collect();
+        let expected: Vec<(i64, Option<f64>, bool)> = [1, 2, 5, 7, 8].iter().map(|&n| if n == hostile_n { (n, None, true) } else { (n, Some(0.5), false) }).collect();
+        assert_eq!(rows, expected);
+        assert_eq!(outcome_rows(&w)[0].0, "friction-scored");
+        let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+        assert_eq!((code, calls()), (0, calls_made), "the marked prompt is not asked again: {err}");
+        fs::remove_dir_all(&w.base).unwrap();
+    }
+}
+
+#[test]
+fn sec_r4_a_hostile_prompt_alone_in_its_chunk_is_marked_not_failed_forever() {
+    // Residual (2): the session's only eligible prompt is the hostile one, so its chunk is one prompt.
+    let w = score_world();
+    let c = rusqlite_open(&w.db);
+    c.execute("update turns set prompt = 'that is wrong, again' where n = 1", []).unwrap();
+    c.execute("update turns set prompt = '<not eligible>' where n in (2, 5, 7, 8)", []).unwrap();
+    drop(c);
+    let fake = claude_failing_on(&w, "that is wrong");
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        codes.push(gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake)).0);
+    }
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model = 'claude:haiku' and error is not null", [], |r| r.get(0)).unwrap();
+    let calls = fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!((codes, marked), (vec![0, 0], 1), "a lone hostile prompt fails every run ({calls} calls)");
+}
+
+#[test]
+fn sec_r4_two_hostile_prompts_first_in_their_chunk_are_marked_not_failed_forever() {
+    // Residual (1): a prompt sent twice, as the first two of the chunk.
+    let w = score_world();
+    let c = rusqlite_open(&w.db);
+    c.execute("update turns set prompt = 'that is wrong, again' where n = 1", []).unwrap();
+    c.execute("update turns set prompt = 'that is wrong, again!' where n = 2", []).unwrap();
+    drop(c);
+    let fake = claude_failing_on(&w, "that is wrong");
+    let mut codes = Vec::new();
+    for _ in 0..2 {
+        codes.push(gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake)).0);
+    }
+    let scored: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model = 'claude:haiku' and score is not null", [], |r| r.get(0)).unwrap();
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!((codes, scored), (vec![0, 0], 3), "two hostile prompts at the start of a chunk fail every run");
+}
+
+#[test]
+fn sec_r4_an_outage_that_starts_mid_chunk_marks_no_prompt() {
+    // The batch call fails (a blip), the first single call answers, then the service is gone for the rest of the chunk.
+    use std::os::unix::fs::PermissionsExt;
+    let w = score_world();
+    let fake = w.base.join("outage-claude.sh");
+    fs::write(&fake, concat!("#!/bin/sh\ncat > /dev/null\necho x >> \"$0.calls\"\nc=$(wc -l < \"$0.calls\" | tr -d ' ')\n",
+        "if [ \"$c\" = 2 ]; then printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"scores\":[{\"id\":1,\"score\":0.5}]},\"modelUsage\":{\"claude-haiku-5-5\":{}}}\\n'; exit 0; fi\n",
+        "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error\":\"server_error\",\"result\":\"x\"}'; exit 1\n")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model = 'claude:haiku' and error is not null", [], |r| r.get(0)).unwrap();
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!(marked, 0, "an outage marked {marked} benign prompts, never to be asked again");
+}
+
+#[test]
+fn a_failed_call_of_the_last_prompt_waits_for_the_control_call() {
+    // Nothing answers after the last prompt, so only the control call can say whether the prompt or the service failed.
+    use std::os::unix::fs::PermissionsExt;
+    let w = score_world();
+    rusqlite_open(&w.db).execute("update turns set prompt = 'that is wrong, again' where n = 8", []).unwrap();
+    let fake = claude_failing_on(&w, "wrong, again");
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    let calls = fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    let marked: Vec<i64> = rusqlite_open(&w.db).prepare("select n from scores where model = 'claude:haiku' and error is not null").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().flatten().collect();
+    assert_eq!((code, calls, marked), (0, 7, vec![8]), "the control answers: the last prompt is marked ({err})");
+    // The service fails after the fourth prompt: the control fails too, so the four answers are kept and nothing is marked.
+    rusqlite_open(&w.db).execute("delete from scores", []).unwrap();
+    let fake = w.base.join("last-claude.sh");
+    fs::write(&fake, concat!("#!/bin/sh\ncat > /dev/null\necho x >> \"$0.calls\"\nc=$(wc -l < \"$0.calls\" | tr -d ' ')\n",
+        "if [ \"$c\" -ge 2 ] && [ \"$c\" -le 5 ]; then printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"scores\":[{\"id\":1,\"score\":0.5}]},\"modelUsage\":{\"claude-haiku-5-5\":{}}}\\n'; exit 0; fi\n",
+        "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error\":\"server_error\",\"result\":\"x\"}'; exit 1\n")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    let calls = fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    let rows: Vec<(i64, bool)> = rusqlite_open(&w.db).prepare("select n, error is not null from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!((code, calls, rows), (1, 7, vec![(1, false), (2, false), (5, false), (7, false)]), "{err}");
+}
+
+#[test]
+fn a_one_prompt_chunk_whose_call_fails_while_the_service_is_down_is_not_marked() {
+    // The chunk's one call is its batch call: the control call is the second, and it fails too.
+    let w = setup();
+    write_session(&w, FA, "2026-11-10T10:00:00.000Z", &[("that is wrong", "r")]);
+    pressure_scripts(&w);
+    assert!(gopola(&w, &["index"]).0);
+    let fake = claude_failing_on(&w, "");
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    let calls = fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model like 'claude:%'", [], |r| r.get(0)).unwrap();
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!((code, calls, marked), (1, 2, 0), "{err}");
+}
+
+#[test]
+fn a_chunk_in_which_every_prompt_fails_makes_at_most_31_calls_and_marks_them_all() {
+    // 20 hostile prompts, and a service that answers a control call: the batch, 20 single calls, and one control call for
+    // each two failures. Each prompt is marked once the control answers, and a second run asks nothing.
+    let w = setup();
+    let turns: Vec<String> = (1..=20).map(|i| format!("that is wrong, again {i}")).collect();
+    let pairs: Vec<(&str, &str)> = turns.iter().map(|t| (t.as_str(), "r")).collect();
+    write_session(&w, FA, "2026-11-10T10:00:00.000Z", &pairs);
+    pressure_scripts(&w);
+    assert!(gopola(&w, &["index"]).0);
+    let fake = claude_failing_on(&w, "that is wrong");
+    let calls = || fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, calls()), (0, 31), "{err}");
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model = 'claude:haiku' and error is not null", [], |r| r.get(0)).unwrap();
+    assert_eq!(marked, 20);
+    // The control calls are the only calls that answered; their usage is counted, and no score is stored for them.
+    assert_eq!(outcome_rows(&w)[0].1, format!("{FA}: 0 scored, 20 rejected by claude-haiku-5-5 in 10 calls"));
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, calls()), (0, 31), "marked prompts are not asked again: {err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_batch_call_two_single_calls_and_the_control_call_that_all_fail_stop_the_run_and_mark_nothing() {
+    // No call after a failure answers: that is an outage or a lost login, not a hostile prompt, so no prompt is marked.
+    let w = score_world();
+    let fake = claude_failing_on(&w, "");
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(fs::read_to_string(fake_file(&fake, ".calls")).unwrap().lines().count(), 4, "the batch, two single calls and the control call");
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model like 'claude:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(marked, 0);
+    assert_eq!(outcome_rows(&w)[0].0, "friction-failed");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_failed_claude_call_stops_the_run_and_auto_still_exits_zero() {
+    let w = score_world();
+    let fake = w.base.join("fake-claude.sh");
+    fs::write(&fake, format!("#!/bin/sh\ncat > /dev/null\necho '{NOT_LOGGED_IN}'\nexit 1\n")).unwrap();
+    Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 1);
+    assert!(err.contains("friction failed: ") && err.contains("failed (exit status: 1): Not logged in · Please run /login"), "{err}");
+    assert_eq!(outcome_rows(&w)[0].0, "friction-failed");
+    // Logged out in JSON mode (claude 2.1.353): an `is_error` envelope with subtype "success". It is the call's failure, so no prompt is marked.
+    fs::write(&fake, "#!/bin/sh\ncat > /dev/null\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\"}'\nexit 1\n").unwrap();
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 1);
+    assert!(err.contains("failed (exit status: 1): Not logged in · Please run /login"), "{err}");
+    let marked: i64 = rusqlite_open(&w.db).query_row("select count(*) from scores where model like 'claude:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(marked, 0, "a lost login marks no prompt");
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--auto", "--model", "claude"]).stdin(std::process::Stdio::null()));
+    assert_eq!(code, 0);
+    assert!(err.contains("friction --auto reads GOPOLA_FRICTION_MODEL"), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn auto_scores_with_claude_from_the_environment() {
+    let w = score_world();
+    let hook = |fake: &Path| {
+        let mut c = friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--auto"]);
+        c.env("GOPOLA_CLAUDE", fake).env("GOPOLA_FRICTION_MODEL", "claude").stdin(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!(r#"{{"session_id":"{FA}"}}"#).as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success(), "the hook exits 0");
+    };
+    hook(&fake_claude(&w, &[batch_answer(&[0.1, 0.9, 0.05, 0.2, 0.3])]));
+    wait_for("the detached run", || outcome_rows(&w).iter().any(|r| r.0 == "friction-scored"));
+    assert!(outcome_rows(&w).iter().any(|r| r.1.contains("rejected by claude-haiku-5-5")));
+    // With no login, the detached run is a failed row that names why; the hook still exits 0.
+    rusqlite_open(&w.db).execute("update turns set prompt = 'you guessed wrong' where n = 1", []).unwrap();
+    let failing = w.base.join("no-login.sh");
+    fs::write(&failing, format!("#!/bin/sh\ncat > /dev/null\necho '{NOT_LOGGED_IN}'\nexit 1\n")).unwrap();
+    Command::new("chmod").arg("+x").arg(&failing).status().unwrap();
+    hook(&failing);
+    wait_for("the failed row", || outcome_rows(&w).iter().any(|r| r.0 == "friction-failed" && r.1.contains("Not logged in · Please run /login")));
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn doctor_counts_unscored_prompts_under_the_chosen_model() {
+    let w = score_world();
+    ended_two_hours_ago(&w);
+    let out = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_SYSCTL", w.base.join("sysctl-1")).env("GOPOLA_FRICTION_MODEL", "claude").arg("doctor")).1;
+    assert!(out.contains("(5 prompts in about 1 calls to claude:haiku)"), "{out}");
+    // Prompts that the model has scored are scored; d3's scores, or none, would not say so.
+    let fake = fake_claude(&w, &[batch_answer(&[0.1, 0.9, 0.05, 0.2, 0.3])]);
+    assert_eq!(gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake)).0, 0);
+    let out = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_SYSCTL", w.base.join("sysctl-1")).env("GOPOLA_FRICTION_MODEL", "claude").arg("doctor")).1;
+    assert!(out.contains("ok    friction: every ended session in 30 days scored"), "{out}");
+    // A setting that does not parse is the models line's to report; the friction line counts as local, under d3.
+    let out = gopola_run(world_command(&w, NO_OLLAMA, MODEL).env("GOPOLA_SYSCTL", w.base.join("sysctl-1")).env("GOPOLA_FRICTION_MODEL", "banana").arg("doctor")).1;
+    assert!(out.contains("so 5 prompts take about 0.1 min)"), "{out}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_single_prompt_whose_answer_is_malformed_is_marked_without_a_second_call() {
+    let w = setup();
+    write_session(&w, FA, "2026-11-10T10:00:00.000Z", &[("that is wrong", "r")]);
+    pressure_scripts(&w);
+    assert!(gopola(&w, &["index"]).0);
+    let fake = fake_claude(&w, &[claude_json("not scores")]);
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (0, 1), "{err}");
+    let row: (Option<f64>, Option<String>) = rusqlite_open(&w.db)
+        .query_row("select score, error from scores where model = 'claude:haiku'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(row, (None, Some("claude-haiku-5-5's answer: no `scores` list".to_string())));
+    assert_eq!(outcome_rows(&w)[0].1, format!("{FA}: 0 scored, 1 rejected by claude-haiku-5-5 in 1 calls"));
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_claude_catch_up_counts_each_scopes_calls_alone_and_pressure_does_not_stop_it() {
+    let w = stalled_world(1);
+    outcome_at(&w, "-2 hours", "friction-deferred", &format!("{}: memory pressure is critical (level 4)", sid(1)));
+    let fake = fake_claude(&w, &[batch_answer(&[0.1, 0.9, 0.2]), batch_answer(&[0.8])]);
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-4", &["--session", FA, "--quiet", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (0, 2), "{err}");
+    let scored: Vec<String> = outcome_rows(&w).into_iter().filter(|r| r.0 == "friction-scored").map(|r| r.1).collect();
+    assert_eq!(scored, vec![format!("{FA}: 3 scored, 0 rejected by claude-haiku-5-5 in 1 calls"),
+                            format!("{}: 1 scored, 0 rejected by claude-haiku-5-5 in 1 calls", sid(1))]);
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -5961,6 +6708,15 @@ fn listing(w: &World, url: &str, args: &[&str]) -> serde_json::Value {
     serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
 }
 
+/// `listing` for a run that scores through the stand-in `fake` and reaches no Ollama.
+fn listing_with(w: &World, fake: &Path, args: &[&str]) -> serde_json::Value {
+    let mut a = vec!["--session", "aaaaaaaa", "--json"];
+    a.extend_from_slice(args);
+    let (code, out, err) = gopola_run(friction_cmd(w, NO_OLLAMA, "sysctl-1", &a).env("GOPOLA_CLAUDE", fake));
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
 #[test]
 fn classifier_joins_once_both_labels_are_confirmed() {
     let w = score_world();
@@ -6163,6 +6919,21 @@ fn without_a_pressure_source_the_run_is_skipped() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(calls(&fake), 0);
     assert_eq!(outcome_rows(&w), vec![("friction-skipped".to_string(), format!("{FA}: friction scoring runs on macOS only"), 0)]);
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// Claude mode loads nothing local, so it reads no memory and runs where there is no pressure source (off macOS, with
+/// no `GOPOLA_SYSCTL`). On a Mac the source always exists, so there this shows that the run reads none: the memory
+/// program is a dead end.
+#[test]
+fn a_run_with_claude_scores_with_no_pressure_source() {
+    let w = score_world();
+    let fake = fake_claude(&w, &[batch_answer(&[0.1, 0.9, 0.05, 0.2, 0.3])]);
+    let mut c = friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]);
+    c.env_remove("GOPOLA_SYSCTL").env("GOPOLA_CLAUDE", &fake);
+    let (code, _, err) = run_out(c);
+    assert_eq!((code, fake_calls(&fake)), (0, 1), "{err}");
+    assert_eq!(outcome_rows(&w).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["friction-scored"]);
     fs::remove_dir_all(&w.base).unwrap();
 }
 
@@ -6473,7 +7244,7 @@ fn a_catch_up_that_cannot_read_the_outcome_rows_says_so() {
 
 /// `gopola doctor` with a memory-pressure script, so that the friction line is the macOS one on any machine.
 fn doctor_at(w: &World, sysctl: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gopola"))
+    let out = bare_gopola()
         .env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects).env("GOPOLA_OLLAMA", NO_OLLAMA).env("GOPOLA_SYSCTL", w.base.join(sysctl))
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
         .current_dir(&w.repo).arg("doctor").output().unwrap();
@@ -6524,9 +7295,247 @@ fn doctor_does_not_count_a_run_in_progress() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+// ---- friction starts its own Ollama ----
+
+/// A stand-in `ollama`: appends `OLLAMA_HOST`, its argument and its pid to `<base>/ollama.started` (one line per start),
+/// then runs `body` (`exec`, so that the recorded pid is the process gopola started).
+fn fake_ollama_bin(w: &World, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = w.base.join("ollama");
+    fs::write(&p, format!("#!/bin/sh\necho \"$OLLAMA_HOST $1 $$\" >> '{}'\n{body}\n", w.base.join("ollama.started").display())).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// A stand-in `memory_pressure -Q` reporting `pct`% of 16 GiB free (the two lines that the real one prints).
+fn memory_script(w: &World, pct: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = w.base.join(format!("memory-{pct}"));
+    fs::write(&p, format!("#!/bin/sh\necho 'The system has 17179869184 (1048576 pages with a page size of 16384).'\necho 'System-wide memory free percentage: {pct}%'\n")).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+/// A loopback address that nothing listens on.
+fn free_address() -> String {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
+}
+
+fn alive(pid: &str) -> bool {
+    Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+/// The `OLLAMA_HOST` of the first start that the stand-in recorded.
+fn started_address(started: &Path) -> String {
+    fs::read_to_string(started).unwrap().split_whitespace().next().unwrap().to_string()
+}
+
+#[test]
+fn friction_starts_ollama_when_it_is_down_and_stops_what_it_started() {
+    let w = score_world();
+    write_session(&w, FB, "2026-11-11T10:00:00.000Z", &[("no, use the other port", "r")]);
+    assert!(gopola(&w, &["index"]).0);
+    let addr = free_address();
+    let child = friction_cmd(&w, &format!("http://{addr}"), "sysctl-1", &["--since", "2026-11-01"])
+        .env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75))
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let started = w.base.join("ollama.started");
+    wait_for("the stand-in ollama", || started.exists());
+    let line = fs::read_to_string(&started).unwrap();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(&parts[..2], [addr.as_str(), "serve"], "OLLAMA_HOST is GOPOLA_OLLAMA's host and port: {line}");
+    let fake = FakeOllama::start_at(&addr, 8, MODEL);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(calls(&fake), 6, "both sessions scored by the one server");
+    assert_eq!(fs::read_to_string(&started).unwrap(), line, "started once");
+    assert!(!alive(parts[2]), "the ollama it started is stopped");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn the_started_servers_children_are_stopped_too() {
+    // `ollama serve` holds d3 in a runner child: stopping the server must stop its group, not only its pid.
+    let w = score_world();
+    let addr = free_address();
+    let runner = w.base.join("runner.pid");
+    let child = friction_cmd(&w, &format!("http://{addr}"), "sysctl-1", &["--session", "aaaaaaaa"])
+        .env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, &format!("sleep 60 &\necho $! > '{}'\nexec sleep 60", runner.display())))
+        .env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75))
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    wait_for("the stand-in's runner", || fs::read_to_string(&runner).is_ok_and(|s| s.ends_with('\n')));
+    let fake = FakeOllama::start_at(&addr, 8, MODEL);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    drop(fake);
+    let pid = fs::read_to_string(&runner).unwrap().trim().to_string();
+    wait_for("the runner of the ollama it started to be stopped too", || !alive(&pid));
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn an_answering_ollama_means_no_start_at_all() {
+    // No stand-in to race: a start would fail on the missing program and the run would be a skip, not scored.
+    let w = score_world();
+    let fake = FakeOllama::start(8, MODEL);
+    let mut c = friction_cmd(&w, &fake.url, "sysctl-1", &["--session", "aaaaaaaa"]);
+    c.env("GOPOLA_OLLAMA_BIN", w.base.join("no-such-ollama")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(outcome_rows(&w)[0].0, "friction-scored", "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn friction_never_stops_an_ollama_it_did_not_start() {
+    let w = score_world();
+    let fake = FakeOllama::start(8, MODEL);
+    let mut c = friction_cmd(&w, &fake.url, "sysctl-1", &["--session", "aaaaaaaa"]);
+    c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 0, "{err}");
+    assert!(!w.base.join("ollama.started").exists(), "an answering Ollama is used as it is");
+    assert_eq!(gopola_with(&w, &fake.url, MODEL, &["embed"]).0, 0, "and still answers after the run");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_run_with_nothing_to_score_starts_nothing() {
+    let w = score_world();
+    let fake = FakeOllama::start(8, MODEL);
+    assert_eq!(friction_at(&w, &fake.url, "sysctl-1", &["--session", "aaaaaaaa"]).0, 0);
+    let mut c = friction_cmd(&w, &format!("http://{}", free_address()), "sysctl-1", &["--session", "aaaaaaaa"]);
+    c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 0, "{err}");
+    assert!(!w.base.join("ollama.started").exists());
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn friction_skips_with_a_reason_when_memory_is_low_or_ollama_is_missing() {
+    for (memory, bin, why) in [(Some(30), true, "MB free, under the 8467 MB that d3 needs"), (None, true, "free memory unreadable"),
+                              (Some(75), false, "ollama is not installed")] {
+        let w = score_world();
+        let mut c = friction_cmd(&w, &format!("http://{}", free_address()), "sysctl-1", &["--session", "aaaaaaaa"]);
+        if let Some(pct) = memory { c.env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, pct)); }
+        if bin { c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")); }
+        let (code, _, err) = run_out(c);
+        assert_eq!(code, 0, "{why}: {err}");
+        assert!(err.contains("friction skipped: ") && err.contains(why), "{err}");
+        assert!(!w.base.join("ollama.started").exists(), "{why}");
+        let rows = outcome_rows(&w);
+        assert_eq!((rows[0].0.as_str(), rows.len()), ("friction-skipped", 1), "{rows:?}");
+        assert!(rows[0].1.starts_with(&format!("{FA}: ")) && rows[0].1.contains(why), "{rows:?}");
+        fs::remove_dir_all(&w.base).unwrap();
+    }
+}
+
+#[test]
+fn an_ollama_that_exits_before_it_answers_is_a_failed_run() {
+    let w = score_world();
+    let mut c = friction_cmd(&w, &format!("http://{}", free_address()), "sysctl-1", &["--session", "aaaaaaaa"]);
+    c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exit 3")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 1);
+    assert!(err.contains("ollama serve exited (exit status: 3) before it answered at http://127.0.0.1:"), "{err}");
+    assert_eq!(outcome_rows(&w)[0].0, "friction-failed");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn a_skipped_session_is_caught_up_by_the_next_detached_run() {
+    let w = stalled_world(2);
+    outcome_at(&w, "-2 hours", "friction-skipped", &format!("{}: 900 MB free, under the 8467 MB that d3 needs with room for the rest of the Mac; Ollama was not started", sid(1)));
+    outcome_at(&w, "-2 hours", "friction-skipped", &format!("{}: friction scoring runs on macOS only", sid(2)));
+    let fake = FakeOllama::start(8, MODEL);
+    let (code, ..) = friction_auto(&w, &fake.url, "sysctl-1", &format!(r#"{{"session_id":"{FA}"}}"#));
+    assert_eq!(code, 0);
+    wait_for("the catch-up", || latest_outcomes(&w).get(&sid(1)).is_some_and(|c| c == "friction-scored"));
+    assert_eq!(latest_outcomes(&w).get(&sid(2)).map(String::as_str), Some("friction-skipped"), "the macOS-only row is not retried");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The hook's detached run with Ollama down and memory low: its own scope is skipped, and the catch-up stops there,
+/// so a stalled session gets no false "not reachable" failure. With memory, one server serves the run's own scope and
+/// the catch-up's, and is started once.
+#[test]
+fn a_detached_run_skips_once_and_starts_one_ollama_for_its_catch_up() {
+    let w = stalled_world(1);
+    outcome_at(&w, "-2 hours", "friction-deferred", &format!("{}: memory pressure is critical (level 4)", sid(1)));
+    let addr = free_address();
+    let auto = |memory: u32| {
+        let mut c = friction_cmd(&w, &format!("http://{addr}"), "sysctl-1", &["--auto"]);
+        c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, memory))
+            .stdin(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!(r#"{{"session_id":"{FA}"}}"#).as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    auto(30);
+    wait_for("the skipped row", || latest_outcomes(&w).get(FA).is_some_and(|c| c == "friction-skipped"));
+    let rows = rows_after_a_moment(&w);
+    assert!(!rows.iter().any(|r| r.0 == "friction-failed" && r.1.starts_with(&sid(1))), "no false failure for the stalled session: {rows:?}");
+    assert_eq!(latest_outcomes(&w).get(&sid(1)).map(String::as_str), Some("friction-deferred"), "the catch-up stopped at the skip: {rows:?}");
+    assert!(!w.base.join("ollama.started").exists());
+    auto(75);
+    let started = w.base.join("ollama.started");
+    wait_for("the stand-in ollama", || started.exists());
+    let fake = FakeOllama::start_at(started_address(&started).as_str(), 8, MODEL);
+    wait_for("the catch-up", || latest_outcomes(&w).get(&sid(1)).is_some_and(|c| c == "friction-scored"));
+    assert_eq!(latest_outcomes(&w).get(FA).map(String::as_str), Some("friction-scored"));
+    assert_eq!(fs::read_to_string(&started).unwrap().lines().count(), 1, "one start for both scopes");
+    let pid = fs::read_to_string(&started).unwrap().split_whitespace().nth(2).unwrap().to_string();
+    wait_for("the started ollama to stop", || !alive(&pid));
+    assert!(calls(&fake) >= 4, "FA's three prompts and sid(1)'s one");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A start that failed is the run's answer for the catch-up too: the catch-up's scope is failed by it, and starts nothing.
+#[test]
+fn a_failed_start_holds_for_the_catch_up_of_the_same_run() {
+    let w = stalled_world(1);
+    outcome_at(&w, "-2 hours", "friction-deferred", &format!("{}: memory pressure is critical (level 4)", sid(1)));
+    let mut c = friction_cmd(&w, &format!("http://{}", free_address()), "sysctl-1", &["--session", FA, "--quiet"]);
+    c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exit 1")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, 75));
+    let (code, _, err) = run_out(c);
+    assert_eq!(code, 0, "{err}");
+    let latest = latest_outcomes(&w);
+    assert_eq!([latest.get(FA), latest.get(&sid(1))], [Some(&"friction-failed".to_string()); 2], "{:?}", outcome_rows(&w));
+    assert_eq!(fs::read_to_string(w.base.join("ollama.started")).unwrap().lines().count(), 1, "one start for both scopes");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn eval_friction_starts_ollama_and_skips_with_exit_1() {
+    let w = setup();
+    pressure_scripts(&w);
+    let dir = friction_eval_copy(&w);
+    let addr = free_address();
+    let run = |memory: u32| {
+        let mut c = eval_friction_cmd(&w, &format!("http://{addr}"), "sysctl-1", &dir, &[]);
+        c.env("GOPOLA_OLLAMA_BIN", fake_ollama_bin(&w, "exec sleep 60")).env("GOPOLA_MEMORY_PRESSURE", memory_script(&w, memory));
+        c
+    };
+    let (code, _, err) = run_out(run(30));
+    assert_eq!(code, 1);
+    assert!(err.contains("eval friction skipped: ") && err.contains("MB free, under the 8467 MB"), "{err}");
+    let child = run(75).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let started = w.base.join("ollama.started");
+    wait_for("the stand-in ollama", || started.exists());
+    let fake = FakeOllama::start_at(started_address(&started).as_str(), 8, MODEL);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("done line (FR-3 AP "));
+    assert!(calls(&fake) > 0);
+    let pid = fs::read_to_string(&started).unwrap().split_whitespace().nth(2).unwrap().to_string();
+    assert!(!alive(&pid), "the ollama it started is stopped");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
 /// `gopola eval friction --dir <dir>` against `url`, with the pressure script `sysctl`; the caller may add env before it runs.
 fn eval_friction_cmd(w: &World, url: &str, sysctl: &str, dir: &Path, extra: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_gopola"));
+    let mut c = bare_gopola();
     c.env("GOPOLA_DB", &w.db).env("GOPOLA_PROJECTS", &w.projects)
         .env("GOPOLA_OLLAMA", url).env("GOPOLA_EMBED_MODEL", MODEL).env("GOPOLA_SYSCTL", w.base.join(sysctl))
         .env("CLAUDE_CONFIG_DIR", w.base.join("claude")).env("COPILOT_HOME", w.base.join("copilot")).env("CODEX_HOME", w.base.join("codex"))
@@ -6600,6 +7609,94 @@ fn eval_friction_scores_the_fixture_set() {
     fs::remove_dir_all(&w.base).unwrap();
 }
 
+/// What the stand-in answers for an eval set, one list per call of 20 rows: 0.9 for a row whose confirmed label is a
+/// correction and 0.1 for any other, so the model's average precision is 1.
+fn eval_batches(dir: &Path) -> Vec<Vec<f64>> {
+    let labels: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("friction-labels-confirmed.json")).unwrap()).unwrap();
+    let scores: Vec<f64> = fs::read_to_string(dir.join("friction.jsonl")).unwrap().lines().filter(|l| !l.trim().is_empty()).map(|l| {
+        let id = serde_json::from_str::<serde_json::Value>(l).unwrap()["id"].as_str().unwrap().to_string();
+        if labels[&id]["label"] == "correction" { 0.9 } else { 0.1 }
+    }).collect();
+    scores.chunks(20).map(<[f64]>::to_vec).collect()
+}
+
+#[test]
+fn eval_friction_with_claude_prints_the_models_ap_and_with_ollama_fr3() {
+    let w = setup();
+    let dir = friction_eval_copy(&w);
+    let rows = fs::read_to_string(dir.join("friction.jsonl")).unwrap().lines().filter(|l| !l.trim().is_empty()).count();
+    let answers: Vec<String> = eval_batches(&dir).iter().map(|b| batch_answer(b)).collect();
+    let fake = fake_claude(&w, &answers);
+    // Pressure level 4 stops a local run; nothing local loads here, so it does not apply.
+    let (code, out, err) = gopola_run(eval_friction_cmd(&w, NO_OLLAMA, "sysctl-4", &dir, &["--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(fake_calls(&fake), rows.div_ceil(20));
+    assert!(out.lines().next().unwrap().ends_with("; scored by claude:haiku (claude-haiku-5-5)"), "{out}");
+    assert!(out.contains("\nclaude      1.000") && out.contains("classifier and FR-3: not scored (Ollama does not answer at http://127.0.0.1:9)"), "{out}");
+    assert!(out.contains("committed   claude 1.000\n"), "{out}");
+    assert!(out.contains("done line (claude AP 1.0000 >= 0.6 on all prompts): pass"), "{out}");
+    assert!(out.ends_with("claude-haiku-5-5: 1 call, 1200 input tokens (9000 read from cache, 0 written), 40 output tokens, $0.0125 by the CLI's estimate\n"), "{out}");
+    let fake_ollama = FakeOllama::start(8, MODEL);
+    let (code, out, err) = gopola_run(eval_friction_cmd(&w, &fake_ollama.url, "sysctl-4", &dir, &["--model", "claude", "--json"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["methods"]["fr3"]["ap"].is_number() && v["methods"]["classifier"]["ap"].is_number() && v["methods"]["claude"]["ap"].is_number(), "{v}");
+    assert!(v["committed_ap"]["claude"].is_number() && v["committed_ap"]["fr3"].is_number(), "{v}");
+    // The done line judges the model's own score, not FR-3, in this mode.
+    assert_eq!((v["done_line"]["claude_ap_at_least"].as_f64(), v["done_line"]["pass"].as_bool()), (Some(0.6), Some(true)), "{v}");
+    assert_eq!((v["model"].as_str(), v["usage"]["calls"].as_u64()), (Some("claude:haiku"), Some(rows.div_ceil(20) as u64)), "{v}");
+    assert_eq!(calls(&fake_ollama), 0, "d3 is never asked");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+#[test]
+fn eval_friction_names_the_row_that_a_model_will_not_score() {
+    let w = setup();
+    let dir = friction_eval_copy(&w);
+    // The batch is malformed, then each of the six rows is asked alone: the third row's answer is still malformed.
+    let mut answers = vec![claude_json("I cannot help with that.")];
+    answers.extend(eval_batches(&dir)[0].iter().enumerate().map(|(i, s)| if i == 2 { claude_json("not a list") } else { batch_answer(&[*s]) }));
+    let fake = fake_claude(&w, &answers);
+    let (code, out, err) = gopola_run(eval_friction_cmd(&w, NO_OLLAMA, "sysctl-1", &dir, &["--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!((code, fake_calls(&fake)), (1, 7), "{out}{err}");
+    assert!(err.contains("eeeeeeee:3: claude-haiku-5-5's answer: no `scores` list") && !err.contains("cannot help"), "{err}");
+    assert!(err.contains("eval friction stopped; spent so far: claude-haiku-5-5: 7 calls"), "the calls that were paid for: {err}");
+    // A failed call is the run's failure, with the CLI's reason, the rows of its call and what had been spent.
+    let failing = w.base.join("no-login.sh");
+    fs::write(&failing, format!("#!/bin/sh\ncat > /dev/null\necho '{NOT_LOGGED_IN}'\nexit 1\n")).unwrap();
+    Command::new("chmod").arg("+x").arg(&failing).status().unwrap();
+    let (code, _, err) = gopola_run(eval_friction_cmd(&w, NO_OLLAMA, "sysctl-1", &dir, &["--model", "claude"]).env("GOPOLA_CLAUDE", &failing));
+    assert_eq!(code, 1);
+    assert!(err.contains("failed (exit status: 1): Not logged in · Please run /login") && err.contains("the call for rows eeeeeeee:1 to eeeeeeee:"), "{err}");
+    assert!(err.contains("eval friction stopped; spent so far: haiku: 0 calls"), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// The classifier needs Ollama; when Ollama answers and the classifier fails, the model's scores were paid for and are
+/// printed, then the failure is reported.
+#[test]
+fn a_failing_classifier_does_not_throw_away_the_models_scores() {
+    let w = setup();
+    let dir = friction_eval_copy(&w);
+    let fake = fake_claude(&w, &eval_batches(&dir).iter().map(|b| batch_answer(b)).collect::<Vec<_>>());
+    let broken = FakeOllama::start_rude(8, MODEL, Rude::Status500);
+    let (code, out, err) = gopola_run(eval_friction_cmd(&w, &broken.url, "sysctl-1", &dir, &["--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("\nclaude      1.000") && out.contains("classifier and FR-3: not scored (it failed, see the error below)"), "{out}");
+    assert!(out.contains("done line (claude AP 1.0000 >= 0.6 on all prompts): pass") && out.trim_end().ends_with("by the CLI's estimate"), "{out}");
+    assert!(err.contains("the classifier failed; the model's scores are printed above: "), "{err}");
+    // With --json the scores print too, and the run still fails.
+    let w2 = setup();
+    let fake = fake_claude(&w2, &eval_batches(&dir).iter().map(|b| batch_answer(b)).collect::<Vec<_>>());
+    let (code, out, err) = gopola_run(eval_friction_cmd(&w2, &broken.url, "sysctl-1", &dir, &["--model", "claude", "--json"]).env("GOPOLA_CLAUDE", &fake));
+    assert_eq!(code, 1, "{out}{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!((v["methods"]["claude"]["ap"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{out}");
+    assert!(err.contains("the classifier failed; the model's scores are printed above: "), "{err}");
+    fs::remove_dir_all(&w.base).unwrap();
+    fs::remove_dir_all(&w2.base).unwrap();
+}
+
 #[test]
 fn eval_friction_json_has_the_same_fields() {
     let w = setup();
@@ -6608,6 +7705,7 @@ fn eval_friction_json_has_the_same_fields() {
     let (code, out, err) = run_out(eval_friction_cmd(&w, &fake.url, "sysctl-1", &friction_fixture(), &["--json"]));
     assert_eq!(code, 0, "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((v["model"].as_str(), v["usage"].is_null()), (Some("local"), true), "{out}");
     assert!(v["prompts"] == 6 && v["committed"] == 6 && v["corrections"] == 3, "{out}");
     assert!((v["methods"]["fr3"]["ap"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{out}");
     assert!(v["methods"]["d3"]["flags"] == 3 && v["methods"]["d3"]["top20_k"] == 1, "{out}");
@@ -6828,7 +7926,7 @@ fn the_version_line_carries_the_update_notice_when_the_cached_manifest_has_a_new
     let cache = w.base.join("cache");
     fs::create_dir_all(&cache).unwrap();
     let version = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_gopola")).env("TOOLS_CACHE_DIR", &cache).arg("--version").output().unwrap();
+        let out = bare_gopola().env("TOOLS_CACHE_DIR", &cache).arg("--version").output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     assert!(!version().contains("available"), "no cached manifest, no notice");
@@ -6840,4 +7938,24 @@ fn the_version_line_carries_the_update_notice_when_the_cached_manifest_has_a_new
     assert!(line.starts_with(&format!("gopola {} (", env!("CARGO_PKG_VERSION"))), "{line}");
     assert!(line.ends_with(" (99.0.0 available: tools update)\n"), "{line}");
     fs::remove_dir_all(&w.base).unwrap();
+}
+
+/// A malformed single answer shows that the service works: it settles the failure before it. The batch fails, prompt
+/// 1's call fails, prompt 2's answer is malformed, so both are marked; then the service is gone (prompts 3 and 4 fail,
+/// and so does the control), and the run fails with nothing more marked.
+#[test]
+fn a_malformed_single_answer_settles_the_failure_before_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = score_world();
+    let fake = w.base.join("settle-claude.sh");
+    fs::write(&fake, concat!("#!/bin/sh\ncat > /dev/null\necho x >> \"$0.calls\"\nc=$(wc -l < \"$0.calls\" | tr -d ' ')\n",
+        "if [ \"$c\" = 3 ]; then printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"scores\":[]},\"modelUsage\":{\"claude-haiku-5-5\":{}}}\\n'; exit 0; fi\n",
+        "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error\":\"server_error\",\"result\":\"x\"}'; exit 1\n")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, _, err) = gopola_run(friction_cmd(&w, NO_OLLAMA, "sysctl-1", &["--session", "aaaaaaaa", "--model", "claude"]).env("GOPOLA_CLAUDE", &fake));
+    let rows: Vec<(i64, bool)> = rusqlite_open(&w.db).prepare("select n, error is not null from scores where model = 'claude:haiku' order by n").unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+    let calls = fs::read_to_string(fake_file(&fake, ".calls")).map_or(0, |s| s.lines().count());
+    fs::remove_dir_all(&w.base).unwrap();
+    assert_eq!((code, calls, rows), (1, 6, vec![(1, true), (2, true)]), "{err}");
 }

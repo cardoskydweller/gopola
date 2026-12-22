@@ -20,7 +20,7 @@ pub struct Opts {
     pub turn: Option<i64>,
     pub full: bool,
     pub quiet: bool,
-    pub model: String,
+    pub model: Option<String>,
     pub until: Option<String>,
     pub before: usize,
     pub after: usize,
@@ -380,13 +380,27 @@ pub fn search(o: &Opts, query: &str) -> Res {
     Ok(())
 }
 
+/// `GOPOLA_SEARCH=words`: search and ask use words only and never contact Ollama. Unset or empty is words and meaning.
+pub fn words_only() -> Result<bool, String> {
+    match std::env::var("GOPOLA_SEARCH") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(v) if v.is_empty() => Ok(false),
+        Ok(v) if v == "words" => Ok(true),
+        Ok(v) => Err(format!("GOPOLA_SEARCH is '{}': set it to words, or leave it unset for words and meaning",
+            crate::transcript::printable(&clip(&v, 80)))),
+        Err(_) => Err("GOPOLA_SEARCH is not UTF-8: set it to words, or leave it unset for words and meaning".into()),
+    }
+}
+
 pub fn search_rows(c: &Connection, o: &Opts, query: &str, project: &str, since: &str, until: &str)
     -> Result<SearchRows, Box<dyn std::error::Error>> {
+    // The variable is --words; --meaning on the command line wins over it, as --model wins over its variable.
+    let words = o.words || (words_only()? && !o.meaning);
     let kind = o.kind.clone().unwrap_or_default();
     // Meaning ranks turns, so it applies only when no --kind narrows the rows, and never with --words.
     // rank_turns asks Ollama nothing when no turn has a vector for the model; then no note either.
     let mut note: Option<String> = None;
-    if o.meaning && !o.words {
+    if o.meaning && !words {
         if !kind.is_empty() {
             note = Some("# meaning not used: --kind searches words only".into());
         } else if !crate::embed::has_vectors(c, &crate::embed::Embedder::from_env().model).unwrap_or(true) {
@@ -394,7 +408,7 @@ pub fn search_rows(c: &Connection, o: &Opts, query: &str, project: &str, since: 
                 crate::embed::Embedder::from_env().model));
         }
     }
-    let meaning: Vec<Hit> = if o.words || !kind.is_empty() { Vec::new() } else {
+    let meaning: Vec<Hit> = if words || !kind.is_empty() { Vec::new() } else {
         let e = crate::embed::Embedder::from_env();
         match crate::embed::rank_turns(c, &e, query, project, since, until, 200) {
             Ok(m) => m,
@@ -878,8 +892,10 @@ fn insert_observation(tx: &Connection, id: i64, project: &str, ts: &str, fields:
     Ok(())
 }
 
-/// How long `summarize` waits for the model at most.
-const MODEL_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// How long a call to the model waits for the answer at most.
+pub(crate) const MODEL_CALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// The model `summarize` asks when `--model` names none.
+const SUMMARY_MODEL: &str = "claude-sonnet-5";
 /// What a hook may run before the harness kills it is 120 s; `summarize --auto` plans for 110.
 const HOOK_BUDGET: std::time::Duration = std::time::Duration::from_secs(110);
 /// A model call that would have less than this is not started: it could not answer before the harness kills gopola.
@@ -893,23 +909,53 @@ fn model_call_limit(started: std::time::Instant, budget: std::time::Duration) ->
     (left >= MODEL_CALL_MIN).then(|| left.min(MODEL_CALL_LIMIT))
 }
 
-/// `cmd`'s output, or an error once `limit` has passed without the child having exited and closed both pipes:
-/// the child's whole process group is killed then. The pipes are read on threads, so a full pipe never stalls
-/// the child; after a kill they are not waited for, because a grandchild could hold them open.
-fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) -> Result<std::process::Output, String> {
-    use std::io::Read;
+/// What `output_within` keeps of a child's stderr: the callers read only its first line.
+const STDERR_KEPT: u64 = 64 << 10;
+
+/// `cmd`'s output, or an error once `limit` has passed without the child having exited and closed both pipes, or once
+/// its stdout passes `MAX_INPUT_BYTES`: the child's whole process group is killed then. Stderr is kept to `STDERR_KEPT`
+/// bytes and the rest is read and dropped, so the child never stalls on it. `input` goes to the child's stdin and the
+/// pipe is then closed, so the child sees end of input. The pipes are read and written on threads, so a full pipe never
+/// stalls the child; after a kill they are not waited for, because a grandchild could hold them open.
+pub(crate) fn output_within(cmd: &mut std::process::Command, input: &[u8], limit: std::time::Duration) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
     let program = cmd.get_program().to_string_lossy().into_owned();
     use std::os::unix::process::CommandExt;
-    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+    let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .process_group(0).spawn().map_err(|e| format!("could not run {program}: {e}"))?;
     let group = child.id() as i32;
-    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || { let mut buf = Vec::new(); let _ = pipe.read_to_end(&mut buf); buf })
+    // A child that exits without reading it closes the pipe: the write then fails, which is no error of ours.
+    let (mut stdin, input) = (child.stdin.take().unwrap(), input.to_vec());
+    std::thread::spawn(move || { let _ = stdin.write_all(&input); });
+    // Keeps the first `cap` bytes. The flag is set when the pipe holds more; the rest is then read into the sink.
+    fn drain(mut pipe: impl Read + Send + 'static, cap: u64) -> (std::thread::JoinHandle<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = over.clone();
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut pipe).take(cap + 1).read_to_end(&mut buf);
+            if buf.len() as u64 > cap {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                buf.truncate(cap as usize);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            buf
+        });
+        (handle, over)
     }
-    let (stdout, stderr) = (drain(child.stdout.take().unwrap()), drain(child.stderr.take().unwrap()));
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let ((stdout, stdout_over), (stderr, _)) = (drain(stdout_pipe, crate::transcript::MAX_INPUT_BYTES), drain(stderr_pipe, STDERR_KEPT));
+    let too_long = || format!("{} answered over {} bytes", crate::transcript::printable(&program), crate::transcript::MAX_INPUT_BYTES);
     let start = std::time::Instant::now();
     let mut exited = false;
     loop {
+        if stdout_over.load(std::sync::atomic::Ordering::Acquire) {
+            // SAFETY: as for the limit below: the child is not reaped yet, so the group id is still reserved to it.
+            unsafe { libc::killpg(group, libc::SIGKILL); }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(too_long());
+        }
         // Look at the child's exit without reaping it: an unreaped child keeps its pid, so the group id stays reserved
         // until the `wait` below, and the kill cannot reach a process group that reused the number.
         if !exited {
@@ -920,7 +966,13 @@ fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) ->
         }
         if exited && stdout.is_finished() && stderr.is_finished() {
             let status = child.wait().map_err(|e| format!("could not wait for {program}: {e}"))?;
-            return Ok(std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() });
+            let stdout_kept = stdout.join().unwrap_or_default();
+            // The flag is set before the thread ends, and the loop may have read it just before that: a child that wrote
+            // more than the cap never comes back as Ok, with its output cut.
+            if stdout_over.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(too_long());
+            }
+            return Ok(std::process::Output { status, stdout: stdout_kept, stderr: stderr.join().unwrap_or_default() });
         }
         if start.elapsed() >= limit {
             // SAFETY: killpg takes no pointer and reads no memory. `group` is the child's pid, which process_group(0) made
@@ -935,7 +987,7 @@ fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) ->
 }
 
 /// One model call, on demand: a compact digest of the session in, three lines out.
-/// The binary is `claude` on PATH (override GOPOLA_CLAUDE, used by the test).
+/// The call goes through `claude::call`; the program is `claude::program()`.
 pub fn summarize(o: &Opts, prefix: &str) -> Res {
     let started = std::time::Instant::now();
     let mut c = crate::db::open()?;
@@ -978,25 +1030,14 @@ fn summarize_session(c: &mut Connection, o: &Opts, prefix: &str, limit: std::tim
         n => return Err(format!("{n} sessions start with '{prefix}'; give more characters").into()),
     };
     let digest = session_digest(c, &id, &project, started.as_deref().unwrap_or(""))?;
-    let prompt = "Below is a digest of one Claude Code session: the user's prompts (>), the assistant's \
-closing line per turn (<), files edited (=) and commits. Write exactly three lines, plain text, no \
+    const SUMMARY_TASK: &str = "Standard input holds a digest of one Claude Code session: the user's prompts (>), the \
+assistant's closing line per turn (<), files edited (=) and commits. Write exactly three lines, plain text, no \
 markdown, each under 40 words:\nasked: what the user wanted\ndone: what was actually completed\nnext: \
 what was left open or said to be next. Use the user's own words where they are specific. Write \
-'nothing' if a line has no content.\n\n";
-    let bin = std::env::var("GOPOLA_CLAUDE").unwrap_or_else(|_| "claude".into());
-    // `--bare` reads only ANTHROPIC_API_KEY or an apiKeyHelper, never the login; `--safe-mode` keeps hooks,
-    // CLAUDE.md, skills, plugins and MCP off and uses the login.
-    let out = output_within(std::process::Command::new(&bin)
-        .args(["-p", "--safe-mode", "--no-session-persistence", "--output-format", "text", "--tools", "",
-               "--model", &o.model, "--"])
-        .arg(format!("{prompt}{digest}")), limit)?;
-    if !out.status.success() {
-        // `claude -p` prints "Not logged in …" on stdout, so stdout is the reason when stderr is empty.
-        let (err, std_out) = (String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
-        let reason = clip(first_line(if first_line(&err).is_empty() { &std_out } else { &err }), 200);
-        return Err(format!("{bin} failed ({}): {reason}", out.status).into());
-    }
-    let summary: String = String::from_utf8_lossy(&out.stdout).lines()
+'nothing' if a line has no content.";
+    let model = o.model.as_deref().unwrap_or(SUMMARY_MODEL);
+    let reply = crate::claude::call(&crate::claude::program(), model, crate::claude::Instruction::Prompt(SUMMARY_TASK), &digest, limit)?;
+    let summary: String = reply.text.lines()
         .map(str::trim).filter(|l| !l.is_empty()).take(3).collect::<Vec<_>>().join("\n");
     if summary.is_empty() {
         return Err("model returned nothing".into());
@@ -1014,7 +1055,7 @@ what was left open or said to be next. Use the user's own words where they are s
         return Ok(());
     }
     if o.json {
-        println!("{}", json_text(&json!({"id": id, "summary": summary, "digest_bytes": digest.len(), "model": o.model})));
+        println!("{}", json_text(&json!({"id": id, "summary": summary, "digest_bytes": digest.len(), "model": model})));
     } else {
         say!("# {}  {project}  {}\n{summary}", short_id(&id), started.as_deref().map(short_ts).unwrap_or_default());
     }
@@ -1124,18 +1165,40 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (stub, pidfile) = (dir.join("claude"), dir.join("pid"));
         // The child exits at once and leaves a process holding the pipe, so the call runs to its limit.
-        std::fs::write(&stub, format!("#!/bin/sh\nsleep 3 &\necho $$ > {}\necho answered\n", pidfile.display())).unwrap();
+        std::fs::write(&stub, format!("#!/bin/sh\nsleep 6 &\necho $$ > {}\necho answered\n", pidfile.display())).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let call = std::thread::spawn({
             let stub = stub.clone();
-            move || super::output_within(&mut std::process::Command::new(&stub), std::time::Duration::from_secs(2))
+            move || super::output_within(&mut std::process::Command::new(&stub), b"", std::time::Duration::from_secs(4))
         });
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        // Polled, not a fixed sleep: under load the shell writes its pid late (2026-12-21, 4 of 6 runs at load 7 to 10).
+        let begun = std::time::Instant::now();
+        let pid: i32 = loop {
+            if let Some(p) = std::fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse().ok()) {
+                break p;
+            }
+            assert!(begun.elapsed() < std::time::Duration::from_millis(3500), "the stub wrote no pid before the call's limit");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // The stub exits right after its pid; give it time to, so the check below is of an exited child, not a live one.
+        std::thread::sleep(std::time::Duration::from_millis(500));
         // SAFETY: signal 0 only tests that the process exists; an exited child that was not reaped still does.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the child was reaped before the kill, so its pid could be reused");
         assert!(call.join().unwrap().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_childs_stderr_is_kept_to_64_kib_and_the_child_can_still_write_to_it_and_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gopola-stderr-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("claude");
+        std::fs::write(&stub, "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' e >&2\necho late >&2\necho answered\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = super::output_within(&mut std::process::Command::new(&stub), b"", std::time::Duration::from_secs(20)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((out.stderr.len(), out.stdout.as_slice()), (65536, &b"answered\n"[..]));
     }
 
     #[test]
@@ -1156,17 +1219,17 @@ mod tests {
         std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let start = std::time::Instant::now();
-        let e = super::output_within(&mut std::process::Command::new(&stub), std::time::Duration::from_secs(1)).unwrap_err();
+        let e = super::output_within(&mut std::process::Command::new(&stub), b"", std::time::Duration::from_secs(1)).unwrap_err();
         assert!(e.ends_with("did not answer in 1 s"), "{e}");
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "killed at the limit");
         std::fs::write(&stub, "#!/bin/sh\necho answered\n").unwrap();
-        let out = super::output_within(&mut std::process::Command::new(&stub), std::time::Duration::from_secs(5)).unwrap();
+        let out = super::output_within(&mut std::process::Command::new(&stub), b"", std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(out.stdout, b"answered\n");
         // The child exits on time but leaves a process holding the pipe: the limit still holds, and the group is killed.
         let pidfile = dir.join("pid");
         std::fs::write(&stub, format!("#!/bin/sh\nsleep 3 &\necho $! > {}\necho answered\n", pidfile.display())).unwrap();
         let start = std::time::Instant::now();
-        let e = super::output_within(&mut std::process::Command::new(&stub), std::time::Duration::from_secs(1)).unwrap_err();
+        let e = super::output_within(&mut std::process::Command::new(&stub), b"", std::time::Duration::from_secs(1)).unwrap_err();
         assert!(e.ends_with("did not answer in 1 s"), "{e}");
         assert!(start.elapsed() < std::time::Duration::from_millis(2500), "limit holds after a normal exit");
         let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();

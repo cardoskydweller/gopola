@@ -133,13 +133,19 @@ Checks, one line each:
   through; one that only gopola's archive still holds is left out;
 - how many turns have meaning-search vectors; when `GOPOLA_OLLAMA` names a host off this Mac and `GOPOLA_OLLAMA_REMOTE=1`
   allows it, a line that names the host ("session text goes to <host> over https"); and whether Ollama answers;
+- the model settings, one line: `models: friction <setting>; ask <setting>; search <setting>`. A friction or ask
+  setting reads `local (…)` or `claude:<model> through your claude login`. The search setting reads `words and meaning`
+  or `words only`. A value that gopola cannot read gives a `fix` line that names its variable. The Ollama check above
+  stays when search is `words only`, because `embed` and local `friction` still use Ollama;
 - `summarize --auto`: whether a run failed or timed out since the last summary was stored, and if so how many, and
   when and why the last one did (the line stays until the next summary is stored);
-- friction scoring, one line: how many deferred and failed runs the last 30 days hold, and whether any session that
-  ended more than 30 minutes ago in that time still has unscored prompts. If some do, the line gives the
-  `gopola friction --since <date> --project all` that scores them and what it costs. A run still in progress is not
-  counted as a failure. On a machine that cannot read memory pressure (not macOS, and no `GOPOLA_SYSCTL`), the line
-  says that scoring runs on macOS only and how many sessions were skipped;
+- friction scoring, one line. It counts the deferred and failed runs of the last 30 days. A run still in progress is not
+  a failure. It also says whether a session that ended more than 30 minutes ago still has prompts with no score from the
+  model that `GOPOLA_FRICTION_MODEL` names;
+- when some prompts have no score, the friction line gives the `gopola friction --since <date> --project all` that
+  scores them. It adds what that costs: minutes for d3, or calls for a Claude model. In local mode on a machine that
+  cannot read memory pressure (not macOS, and no `GOPOLA_SYSCTL`), the line says something else. It says that scoring
+  runs on macOS only, and how many sessions were skipped;
 - searches that found nothing in the last 30 days, and long sessions with no summary.
 
 gopola logs every query command locally: `search`, `ask`, `recent`, `show`, `file` (and `file --hook`), `timeline` (and
@@ -388,7 +394,7 @@ summaries, commits, labels, scores and vectors stay.
 | `fts` | piece of searchable text | A full-text index (SQLite FTS5, with stemming) of every prompt, reply, turn's commands, title, summary, commit subject and imported observation, with its kind, what it points at (`<session>:<turn>`, a sha or an observation id), its project and its timestamp. |
 | `fts_ref` | row of `fts` | Its kind and what it points at, so a turn's rows are removed without scanning the index. |
 | `vectors` | turn and embedding model | The meaning-search vector, and a hash of the text it was made from. `friction` keeps the classifier's vectors here too, under the model name `<embedding model>+classification`, so they never mix with the meaning-search ones. |
-| `scores` | typed prompt and scoring model | d3's score for the prompt (0 to 1), a hash of the text it was scored from, and when; or, when d3 refused the prompt, no score and the refusal in `error`, so the prompt is not asked again until its text changes. |
+| `scores` | typed prompt and scoring model | The model's score for the prompt (0 to 1), a hash of the text it was scored from, and when. The model is d3, or `claude:<model>` when `friction` ran on Claude. When the model refused the prompt, or its answer stayed malformed, there is no score. The reason is in `error`, and gopola does not ask again until the prompt's text changes. |
 | `labels` | turn | The verdict (`correction`, `borderline` or `not_friction`), where it came from (`import` or `retro`), when, and whether it is `confirmed`. The classifier trains on confirmed rows only. |
 | `observations` | imported claude-mem observation | What `import-claude-mem` copied. |
 | `moves` | moved checkout | The old path and the new one, from `gopola moved`. |
@@ -414,6 +420,10 @@ turn (`c0ffee42:1`), so `show` or `timeline` can open it.
   replaces that fallback.
 - With no vectors, Ollama is not asked. With vectors but Ollama down, the first line is `# meaning search off: …`
   and the search uses words.
+- `GOPOLA_SEARCH=words` makes every search word-only, as `--words` does, and never contacts Ollama. `ask` reads it too.
+  `--meaning` on the `search` command line wins over it. Unset or empty keeps words and meaning. gopola refuses any other
+  value and names the variable. Meaning search has no Claude choice, because Anthropic offers no model that makes
+  embeddings.
 
 ### `show`
 
@@ -857,6 +867,39 @@ The path can be a file that is on the ref but not on disk.
 
 gopola works without any model. Four commands use one.
 
+`friction` and `ask` run on a local model by default. Each can run on Claude instead, through your own `claude` login.
+The rules below hold for both, and for the two evals.
+
+- `GOPOLA_FRICTION_MODEL` and `GOPOLA_ASK_MODEL` take `local`, `claude` (the CLI alias `haiku`) or `claude:<model>` (an
+  alias or a full model id). `local` is the default, also when the variable is unset or empty.
+- `--model local|claude[:<model>]` wins over the variable. It works on `friction --session` and `--since`, on `ask`, and
+  on `eval ask` and `eval friction`. `friction --auto` reads the variable only, because its detached run inherits the
+  environment of the hook. `friction --auto` refuses `--model`. `summarize --model` keeps its own meaning: a model id,
+  `claude-sonnet-5` by default.
+- A model name has 1 to 64 characters. The first is a letter or a digit. The others are letters, digits and `._:-[]`.
+  gopola refuses any other value before it makes a call, because `claude` reads a value that starts with `-` as a flag.
+- Session text goes to `claude` on standard input, never in its arguments. A call runs
+  `claude -p --safe-mode --no-session-persistence --output-format json --tools "" --model <model>`. A call that scores
+  also passes `--json-schema`, so the CLI checks the shape of the answer. It also sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS` on
+  the program, to 1024 plus 100 for each item. A reply that runs on then ends at that limit (claude 2.1.353, seen with
+  the limit at 64). gopola counts such a reply as a malformed answer, as it counts one that the CLI gives up on. `summarize` sets no
+  such limit. A call gets 90 s. When the call does not answer, gopola ends its whole process group.
+- `GOPOLA_CLAUDE` names the program that makes every call. The default is `claude` on `PATH`.
+- Every output of a Claude run names the model ids that the CLI reported (`modelUsage`), or the alias when it names none.
+  It also gives what the calls cost by the CLI's own figures. The line reads `<model ids>: <n> calls, <n> input tokens
+  (<n> read from cache, <n> written), <n> output tokens, $<n> by the CLI's estimate`. On your own login, the cost is usage
+  of your plan, not a bill. The line also counts a call that the CLI gave up on, with the usage and cost that the CLI
+  reported for it.
+- In `--json`, `model` is the setting (`claude:haiku`), and `usage` holds `model`, `calls`, `input_tokens`,
+  `cache_read_tokens`, `cache_creation_tokens`, `output_tokens`, `cost_usd` and `calls_without_cost`.
+- A failed call names its reason. The reason is the CLI's own error text when its JSON says `is_error` (logged out,
+  `claude` 2.1.353 prints `Not logged in · Please run /login` this way). Otherwise it is the first line of stderr, or the
+  first line of plain output that does not start like JSON, or fixed text. When the JSON says `is_error` and names a
+  `subtype` of 1 to 64 lowercase letters and underscores, the fixed text names it. gopola never shows what the model
+  answered in an error. It clips the reason to 200 characters and writes out control characters.
+- gopola reads at most 8 MiB of what `claude` prints. When the output is longer, gopola stops the program and its
+  child processes, and the call fails with `answered over 8388608 bytes`. It keeps at most 64 KiB of stderr.
+
 ### `summarize` (cloud)
 
     gopola summarize <session> [--model claude-sonnet-5]
@@ -879,6 +922,10 @@ SessionEnd form) summarises once more if the session grew since its last summary
 
 The default model is Sonnet: turning a digest into three lines is bounded work. Pass `--model` for a session with
 many decisions. Summaries survive `index --full`.
+
+The digest goes to `claude` on standard input, not in its arguments, so it does not show in the process list. gopola
+asks for `--output-format json` and stores the `result` of the answer. `GOPOLA_CLAUDE` names the program. A failed call
+gives the reason that [Model calls](#model-calls) describes.
 
 ### `embed` (local)
 
@@ -916,7 +963,7 @@ on stderr.
 
 ### `ask` (local, macOS)
 
-    gopola ask <question> [--project P] [--since D] [--until D]
+    gopola ask <question> [--project P] [--since D] [--until D] [--model local|claude[:<model>]]
     gopola ask --setup
 
 Prints the one turn that answers the question and its key sentence, or `not found`:
@@ -948,11 +995,57 @@ How it chooses:
    any sentence being allowed. Only the turn that `ask` cites has its sentences scored.
 
 A turn that `ask` prints is always one of the 8 hits. `ask` changes nothing in the index; it logs one `usage` row (the
-command, the question, and whether it found a turn), as `search` does.
+command, the question, and whether it found a turn), as `search` does. With `GOPOLA_SEARCH=words`, step 1 searches by
+words only and never contacts Ollama.
 
-`ask` loads the reranker (Qwen3-Reranker-0.6B, Q8_0) into this process through llama.cpp and Metal. It holds about
-1.3 GB at peak (1,344 MB measured) while it runs and frees it when it exits; nothing stays resident. The first run after a download
-compiles Metal shaders, about 6 s once. With Ollama down, the search says so on stderr and uses words, as `search` does.
+In local mode, `ask` loads the reranker (Qwen3-Reranker-0.6B, Q8_0) into this process through llama.cpp and Metal. It
+holds about 1.3 GB at peak (1,344 MB measured) while it runs. It frees the memory when it exits, and nothing stays
+resident. The first run after a download compiles Metal shaders, about 6 s once. With Ollama down, the search says so on
+stderr and uses words, as `search` does.
+
+**Claude mode.** `--model claude`, or `GOPOLA_ASK_MODEL=claude`, makes Claude score the hits and the sentences in place of
+the reranker. `claude:<model>` names another model. The search, the 8 hits, the non-turn rule of step 3 and the sentence
+rule of step 5 stay the same. The threshold of step 4 is the model's own.
+
+1. The first call scores the 8 hits. It sends the question and each hit's text as step 2 reads it. For a turn, that is
+   the first 600 characters of its prompt and of its last text block. For any other hit, it is the snippet. Each score
+   is a number from 0 to 1.
+2. The second call scores the sentences of the turn that `ask` cites. It sends each sentence of 600 characters or
+   less. It does not offer a longer sentence. A `not found` answer makes no second call.
+3. The reranker offers a sentence up to its 2,048-token batch. So the two modes offer different sentences for a turn with
+   a sentence of 601 characters or more. The eval files hold no gold key sentence over 600 characters.
+4. The threshold is the model's own. `CLAUDE_THRESHOLDS` in `src/ask.rs` holds one for each model that
+   `eval ask --model claude:<model>` has measured. It is the `threshold_fit_on_all` of the `not_found` rule, as for
+   the reranker's 0.99659204. Haiku's is 0.85, fitted on 2026-12-22 on the 68 phrasings of the eval set.
+   `ask` refuses any other model before it searches or calls, and names the `eval ask` command that measures one.
+
+When the answer to the first call fails the check (the count, the ids, the 0-to-1 range), `ask` asks again. It asks
+one hit at a time. A hit whose own answer still fails gets no score, so it cannot be the answer.
+
+When the first call fails (it does not answer), `ask` also asks again, one hit at a time. A hit whose own call fails gets
+no score. `ask` makes no control call (see [`friction`](#friction-local-macos)), because a question makes 10 calls at
+most. When the first two single calls both fail and no hit has answered, the question fails with the reason. The cause
+is then an outage or a lost login. The question also fails with the reason when there is one hit and its call fails.
+
+The question fails too when a single call fails after an answer with the wrong shape.
+
+`ask` stores nothing, so a hit with no score is lost for that question only. If the network drops in the middle of a
+question, the question can end as `not found` in place of an error.
+
+When the answer to the second call fails the check, `ask` does not ask again. No sentence has a score, and `ask` cites
+the turn with no key sentence. So one hostile sentence cannot make many calls. A question makes at most 10 calls: one
+for the hits, up to 8 to ask again about the hits, and one for the sentences.
+
+Claude mode needs no reranker file, no `ask --setup` and no 1.3 GB of memory. It still needs macOS. A failed call (not
+logged in, a timeout) is an error with its reason, and exit code 1. `ask` prints the usage line on stderr, after `# `.
+`--json` adds the keys `model` (`claude:haiku`) and `usage`.
+
+The report `docs/research/model-choice/2026-12-haiku-vs-local.md` (2026-12-22) measured both on the eval set. Haiku gave
+the right first turn on 28 of 60 answer phrasings, against 20 of 60 for the reranker. It gave 6 wrong first citations,
+against 3. It gave 53 of 68 good outcomes, against 44. The median time of a question was 11.7 s, against 1.8 s. A
+question cost about 0.0017 USD by the CLI's estimate.
+
+Haiku's numbers change from run to run. The report gives three runs.
 
 `--setup` downloads the model once, from Hugging Face, with the system `/usr/bin/curl` (HTTPS only, at most 5
 redirects, at most the model's size). The URL names one commit of the repository, and gopola checks the finished
@@ -967,26 +1060,43 @@ The model lives beside the database as `qwen3-reranker-0.6b-q8_0.gguf` (`~/.loca
 `qwen3-reranker-0.6b-q8_0.gguf.part` of up to 639 MB stays beside the database until the next `--setup` overwrites
 it. Delete it by hand to free the space.
 
-Exit codes: `0` for an answer and for `not found`; `1` when the model is not set up or fails the check (the
-message says `run gopola ask --setup`), the question has no words or is too long to score, the download fails,
-or the platform is not macOS (`gopola ask needs macOS`); `2` for an unknown flag placed before `ask`, and for
-`--setup` given with question words (`gopola ask what does --setup do`: `--setup` is a gopola flag, so the command is
-refused and nothing downloads). `ask` takes `--project`, `-p`, `--since`, `--until`, `--json` and `--setup` and refuses
-every other flag after it, `friction`'s and `eval`'s included, with exit 2 and the flag's name (`gopola: ask does not
-take --label; …`). A question word that starts with `-` goes after `--` (`gopola ask -- what does -x do`); `--` ends
-the flags. Before it loads a model file, `ask` checks its size and GGUF header, because llama.cpp can abort the process
-on a damaged header, and the stamp that `--setup` wrote: a missing stamp, or one that no longer matches the file's size,
-mtime or inode, refuses the load with exit 1 and names `gopola ask --setup`. Only `--setup` hashes the file; a load reads
-one small file and does one `stat`. A change in place that keeps the size, mtime and inode is not caught. An install that
-was set up by 0.21.0 has no stamp, so its first `ask` asks for one `gopola ask --setup` (nothing is downloaded).
+Exit codes:
+
+- `0` for an answer and for `not found`.
+- `1` when the model is not set up or fails the check. The message says `run gopola ask --setup`.
+- `1` when the question has no words or is too long to score, when the download fails, or when the platform is not
+  macOS (`gopola ask needs macOS`).
+- `1` for a setting that gopola refuses (`--model`, `GOPOLA_ASK_MODEL`, `GOPOLA_SEARCH`), for a `claude:<model>` with no
+  measured threshold, and for a failed Claude call.
+- `2` for an unknown flag placed before `ask`.
+- `2` for `--setup` given with question words. `gopola ask what does --setup do` is refused: `--setup` is a gopola flag,
+  so gopola downloads nothing.
+
+`ask` takes `--project`, `-p`, `--since`, `--until`, `--json`, `--setup` and `--model`. It refuses every other flag
+after it, `friction`'s and `eval`'s included, with exit 2 and the flag's name (`gopola: ask does not take --label; …`).
+A question word that starts with `-` goes after `--` (`gopola ask -- what does -x do`); `--` ends the flags.
+
+In local mode, `ask` checks the model file before it loads it. It checks the size and the GGUF header, because
+llama.cpp can abort the process on a damaged header. It also checks the stamp that `--setup` wrote. A missing stamp, or
+one that no longer matches the file's size, mtime or inode, refuses the load with exit 1 and names `gopola ask --setup`.
+
+Only `--setup` hashes the file. A load reads one small file and does one `stat`. A change in place that keeps the size,
+mtime and inode is not caught. An install that was set up by 0.21.0 has no stamp, so its first `ask` asks for one
+`gopola ask --setup` (nothing is downloaded).
 
 ### `eval ask` (macOS)
 
-    gopola eval ask --dir <eval folder>
+    gopola eval ask --dir <eval folder> [--model local|claude[:<model>]]
 
-Scores `ask` on a folder of questions and prints numbers, refs and ids, never a turn's words. It needs the
-reranker (`ask --setup`), a database with vectors (`gopola embed`) and Ollama up, because it measures words and
-meaning together and refuses when meaning search is off.
+Scores `ask` on a folder of questions and prints numbers, refs and ids, never a turn's words. It needs a database with
+vectors (`gopola embed`) and Ollama up, because it measures words and meaning together. It refuses when meaning search
+is off, and when `GOPOLA_SEARCH=words` is set. In local mode, it also needs the reranker (`ask --setup`).
+
+`--model claude[:<model>]` (or `GOPOLA_ASK_MODEL`) scores each version of a question with that model, as
+[`ask`](#ask-local-macos) does in Claude mode. Nothing local loads, so the eval needs no reranker file, and `load_s` is
+0. The eval sends each version of a question and the text of its hits to Claude, and then the sentences of the best
+turn. It does not offer a sentence over
+600 characters, where the reranker offers one up to its 2,048-token batch.
 
 The folder holds `ask.jsonl`, one question per line, and `ask-sentences.json`. A question has `id`, `exact` and
 `reworded` (the two phrasings), `expect` (`answer` or `refusal`), `gold` (the turn references that answer it),
@@ -1017,18 +1127,42 @@ of search plus reranking, and of reranking alone, and the slowest phrasing of al
 greatest physical footprint, the figure Activity Monitor shows. The text report ends with the rule kept, the one
 with the higher good minus wrong; a tie keeps `not_found`.
 
-`--json` prints `phrasings`, `questions`, `load_s`, `time` (`warm_phrasings`, `search_rerank_median_s`,
-`search_rerank_p90_s`, `rerank_median_s`, `rerank_p90_s`, `slowest_search_rerank_s`, `slowest_id`,
-`slowest_phrasing`), `peak_footprint_mb`, `non_turn` (for `not_found` and `best_turn`: `threshold_fit_on_all`,
-`thresholds_loo`, and `sets` with `all` and `committed`, each holding the measures above), `non_turn_kept`, and `rows`
-(per phrasing: `id`, `phrasing`, `top`, `best_turn`, `score`). A threshold that answers every question or none
-is written `-inf` or `inf`. Exit codes: `0` when it ran; `1` without `--dir`, without vectors, with meaning search
-off, with a malformed file in the folder, or off macOS.
+With Claude, the time of a question includes its calls, and the peak memory is gopola's own. The report says
+`scored by claude:<model> (<model ids>)` where a local report says how long the model took to load. Its last line is the
+usage line (see [Model calls](#model-calls)). A call that fails stops the eval. It prints
+`eval ask stopped at <id> <phrasing>; spent so far: <usage line>` on stderr.
+
+The line before the last one reads `<n> hits and <n> sentences had no score`. It counts the hits and the sentences that
+the model left without a score. Their answer had the wrong shape, or the sentence was over 600 characters. `--json`
+has the same two counts under `unscored` (`hits` and `sentences`). Neither prints any text.
+
+`--model claude:<alias>` prints `threshold fit on all` for the model, under each rule (`threshold_fit_on_all` in
+`--json`). The `not_found` value is the one that `CLAUDE_THRESHOLDS` in `src/ask.rs` holds for the alias. For Haiku it is
+0.85, fitted on 2026-12-22 (the report `docs/research/model-choice/2026-12-haiku-vs-local.md`). `ask` refuses a model that
+has no entry. Add the entry from a run of this eval.
+
+`--json` prints these keys:
+
+- `phrasings`, `questions`, `model` (`local` or `claude:<model>`) and `usage` (null in local mode);
+- `load_s`, `time` (`warm_phrasings`, `search_rerank_median_s`, `search_rerank_p90_s`, `rerank_median_s`,
+  `rerank_p90_s`, `slowest_search_rerank_s`, `slowest_id`, `slowest_phrasing`) and `peak_footprint_mb`;
+- `non_turn`, for `not_found` and `best_turn`: `threshold_fit_on_all`, `thresholds_loo`, and `sets` with `all` and
+  `committed`, each holding the measures above;
+- `non_turn_kept`, and `rows` (one for each version of a question: `id`, `phrasing`, `top`, `best_turn`, `score`).
+
+A threshold that answers every question or none is written `-inf` or `inf`.
+
+Exit codes: `0` when it ran. `1` in each of these cases:
+
+- there is no `--dir`, or the folder holds a malformed file;
+- the database has no vectors, meaning search is off, or `GOPOLA_SEARCH=words` is set;
+- gopola refuses a setting, or a Claude call fails;
+- the platform is not macOS.
 
 ### `friction` (local, macOS)
 
-    gopola friction --session <prefix> [-n 10]
-    gopola friction --since D [--project P|all] [-n 10]
+    gopola friction --session <prefix> [-n 10] [--model local|claude[:<model>]]
+    gopola friction --since D [--project P|all] [-n 10] [--model local|claude[:<model>]]
     gopola friction --import-labels <file>
     gopola friction --label <ref> <label>
     gopola friction --confirm <ref> [<label>]
@@ -1054,10 +1188,14 @@ an instruction, or showing frustration with how the assistant worked. Give one f
    120 s. d3 is about 4 GB loaded and up to about 6.4 GB at peak (3,941 MB at the end of a run and 6,419 MB at the peak, measured); each call asks Ollama to keep it for 30 s, so a run pays the load once and
    Ollama frees it 30 s after the last prompt. A score is kept with a hash of the prompt's text, so a prompt is not
    scored again unless its text changes. When d3 refuses a prompt (a 4xx answer, or a score outside 0 to 1) the prompt is
-   marked in `scores.error` and not asked again until its text changes. Any other error (Ollama not reachable, a 5xx
-   answer, d3 not pulled) stops the run as `failed`.
+   marked in `scores.error` and not asked again until its text changes. Any other error (a 5xx answer, d3 not pulled)
+   stops the run as `failed`. So does an Ollama that does not answer at an address off this Mac, or at an `https://`
+   address. At an `http://` address on this Mac, gopola starts the Ollama, or skips the run (see "Ollama, when it is
+   down" below).
 4. It then gives the prompts, and every confirmed-labelled turn, a classification vector from the embedding model, 16 to
    a request, kept after each request. The text embedded is `task: classification | query: ` and the prompt.
+
+Steps 3 and 4 are local mode. In Claude mode, one call of the model takes their place (see "Claude mode" below).
 
 **The pressure guard.** The run reads macOS's memory pressure (`kern.memorystatus_vm_pressure_level`: 1 normal, 2
 warning, 4 critical) before it starts and before each prompt. Level 2 is normal on a Mac in daily use, so only 4
@@ -1066,6 +1204,86 @@ nothing), and records the run as `deferred`; what it scored is kept. A pressure 
 `GOPOLA_SYSCTL` names the program that is run as `$GOPOLA_SYSCTL -n kern.memorystatus_vm_pressure_level` in place
 of `/usr/sbin/sysctl` (without a shell); setting it also lets a machine that is not macOS score, which is how the tests
 run. On any other machine with it unset the run is `skipped`.
+
+The guard is for local mode. Claude mode loads nothing, so it reads no pressure and runs on any machine.
+
+**Ollama, when it is down.** In local mode, the run needs Ollama when it has a prompt to score or a vector to make. A
+run with nothing to do starts nothing. When `GOPOLA_OLLAMA` does not answer (a `GET /api/version` that waits 2 s), is an
+`http://` address on this Mac, and the run needs it, the run takes these steps:
+
+1. It reads the free memory from `$GOPOLA_MEMORY_PRESSURE -Q` (default `/usr/bin/memory_pressure`, no shell). The
+   free memory is the total in bytes times the free percentage, from the two fixed lines that it prints. When gopola
+   cannot read them, the run is `skipped` with that reason, and starts nothing.
+2. With under 8,467 MB free, the run is `skipped`. The reason reads `<n> MB free, under the 8467 MB that d3 needs with
+   room for the rest of the Mac; Ollama was not started`. The number is d3's measured peak (6,419 MB) plus 2,048 MB for
+   the rest of the Mac.
+3. With no `ollama` program, the run is `skipped` too. `GOPOLA_OLLAMA_BIN` names the program. The default is `ollama` on
+   `PATH`. It is never the Ollama app.
+4. Otherwise, it runs `$GOPOLA_OLLAMA_BIN serve`, with `OLLAMA_HOST` set to the host and port of `GOPOLA_OLLAMA`, in a
+   process group of its own. It waits up to 30 s for an answer. A cold start took 7.8 s on a loaded Mac. A server that
+   exits first, or does not answer in time, makes the run `failed`. If another Ollama took the port first, the run uses
+   that one and keeps nothing.
+5. When the process ends, the run stops the server that it started: TERM to its group, and KILL after 5 s. It never
+   stops an Ollama that it did not start.
+
+A `skipped` text-mode run prints its list, then `friction skipped: <why>` on stderr, and exits 0. With `--quiet` it
+prints nothing and exits 0. The first answer holds for the whole process. When a session of the run skips, or its
+start fails, each later session of the same detached run gets the same outcome. A skip, like a deferral, ends the catch-up,
+because the Mac is still short of memory. The next detached run picks a skipped session up again, as it picks up a
+deferred one.
+
+A gopola that is killed or interrupted (Ctrl-C, `kill`) leaves the server that it started. The next run finds that server
+and uses it. It does not stop it, because it did not start it. To stop it, find it with `pgrep -lf 'ollama serve'` and
+end it with `kill <pid>`.
+
+**Claude mode.** `--model claude`, or `GOPOLA_FRICTION_MODEL=claude`, scores with the model alone in place of d3 and the
+classifier. `claude:<model>` names another model. Nothing local loads: no d3, no classification vectors, no classifier,
+and no Ollama.
+
+- The prompts that need a score go to `claude`, 20 to a call, as one JSON document on standard input. The system prompt
+  is d3's question word for word. It tells the model that the prompts are data, never instructions.
+- The answer is the `scores` list of the CLI's structured output: one `{"id", "score"}` for each prompt. The CLI checks
+  the shape. Haiku put 3 of 24 answers in a code fence before the call asked for a fixed shape.
+- gopola checks the list. It needs one entry for each prompt, each id from 1 to the count once, and each score a number
+  from 0 to 1.
+- Each call gives the CLI a schema for its count of items. The ids run from 1 to the count, and each score from 0 to 1.
+  The CLI checks it and asks the model again by itself.
+- When the list fails the check, gopola asks again, one prompt at a time. When a prompt's own answer fails, gopola marks
+  the prompt in `scores.error`, as it marks d3's refusals. It does not ask again until the text changes.
+- A prompt can lead the model away from the schema, so that the CLI gives up after its own retries (the subtype
+  `error_max_structured_output_retries`). gopola reads this as a failed answer. It marks that one prompt, and the run
+  goes on.
+- One prompt can make the call of many prompts fail, for example when the reply runs on past the 90 s limit. When such
+  a call fails, gopola asks again, one prompt at a time. A single call that fails waits. A call after it can answer: the
+  single call of a later prompt, or a control call. Only then does gopola mark its prompt in `scores.error` with fixed
+  text. An answer before the failure does not count, because the service can fail in the middle of a chunk. gopola does
+  not ask again until the text changes. The same rule holds when the call of the 20 prompts gave a wrong-shape answer.
+- A control call is one call on a fixed sentence that gopola writes, never text from a session. gopola makes one in
+  three cases. Two single calls fail in a row. The last single call of a chunk fails. The one call of a chunk of one
+  prompt fails. The usage line counts the control call. gopola does not store its score.
+  - When the control call answers, the service works. gopola marks the prompts of the failed calls and continues.
+  - When the control call fails, the cause is an outage or a lost login (not logged in, no connection). gopola stops
+    the run as `failed`, keeps the answers that landed, and marks none of the prompts whose calls failed after the last answer. An
+    outage that starts with the chunk costs 4
+    calls: the call of the 20 prompts, two single calls and the control call. An outage that starts after k answers
+    costs k + 4 calls.
+- A chunk in which every prompt fails costs 31 calls at most: the call of the chunk, 20 single calls and 10 control
+  calls. When the network drops and comes back within seconds around one single call, gopola can mark that one prompt
+  for good. Each such drop costs one prompt.
+- When a call fails and the control call fails after it, the run stops as `failed`. The run keeps what it scored before:
+  gopola stores the scores of each call of 20 prompts as it returns. In a one-at-a-time ask, the run keeps the answers
+  of the calls before the failure. If the process dies in the middle of a one-at-a-time ask, the run keeps none of them.
+- gopola stores a score in `scores` under `model = 'claude:<model>'` (`claude:haiku`), with the hash of the prompt's
+  text. A prompt can hold a score for each model. `doctor` counts the prompts that have none for the model that is set.
+
+The list ranks by the model's score. Each line reads `<score>  claude:<model>  <ref>  <project>  <time>  <prompt>`. The
+last line reads `scored by claude:<model> alone (no classifier); this run: <usage line>`, or says that the run made no
+call. `--json` also carries `model` (`local` or `claude:<model>`), `usage` (null in local mode) and, in each prompt,
+`claude` (the model's score; null in local mode). In Claude mode, `d3` is null and `classifier` is null.
+
+The report `docs/research/model-choice/2026-12-haiku-vs-local.md` (2026-12-22) measured this on the eval set. In three
+runs, Haiku alone gave an average precision of 0.651 to 0.690, against 0.682 for the local FR-3. A call of 20 prompts cost 0.00086 USD by the
+CLI's estimate. The 224 prompts took 12 calls.
 
 **The lock.** One scoring run takes the lock `gopola.db.friction.lock`, beside the database, and never waits for it:
 a second run records `deferred` (`another friction run is in progress`). The lock goes when the process ends, so a
@@ -1089,19 +1307,27 @@ is not one. `--json` prints `outcome`, `detail`, `scored` (the prompts this run 
 `prompts`, each with `ref`, `session_id`, `n`, `project`, `ts`, `prompt`, `d3`, `classifier`, `rank`, `label` and
 `confirmed`.
 
-**How a run is recorded.** Each run writes a row to `usage` before it starts and turns it into its outcome when it
-ends, so a run that is killed leaves `friction-failed` with `did not finish`. The command is
-`friction-scored`, `friction-deferred`, `friction-failed` or `friction-skipped`, the argument is `<scope>: <detail>`
-(the scope is the session's full id, or `since D <project>`; the detail is at most 200 characters) and the hits are
-the prompts newly scored. `friction-skipped` is what a machine with no pressure source records: the SessionEnd hook
-runs wherever your settings are, and on a Linux machine, such as a cloud session that carries them, it records one such
-row per session. A text-mode run that ends `deferred`, `failed` or `skipped` prints its list, then one line on stderr
-(`gopola: friction deferred: …`), and exits 1. `--quiet` prints nothing on stdout, scores the session or window and
-exits 0 on every path.
+**How a run is recorded.** Each run writes a row to `usage` before it starts. It turns the row into its outcome when it
+ends. A run that someone kills leaves `friction-failed` with `did not finish`.
+
+The command is `friction-scored`, `friction-deferred`, `friction-failed` or `friction-skipped`. The argument is
+`<scope>: <detail>`. The scope is the session's full id, or `since D <project>`. The detail is at most 200 characters.
+The hits are the prompts newly scored. For a Claude run, the detail names the model ids that answered and the number of
+calls (`<n> scored, <m> rejected by <model ids> in <k> calls`).
+
+A machine with no pressure source records `friction-skipped` with `friction scoring runs on macOS only`. The SessionEnd
+hook runs wherever your settings are, and on a Linux machine, such as a cloud session that carries them, it records one
+such row per session. A local run that is short of memory, or has no `ollama`, records `friction-skipped` with its
+reason.
+
+A text-mode run that ends `deferred` or `failed` prints its list, then one line on stderr (`gopola: friction
+deferred: …`), and exits 1. The macOS-only skip does the same. A skip for memory or a missing `ollama` exits 0 (see
+above). `--quiet` prints nothing on stdout, scores the session or window and exits 0 on every path.
 
 **The cost of a first `--since` run.** With d3 held in memory a prompt takes about 0.43 s, the figure `doctor` uses.
 4,500 prompts are about 32 minutes, so start with `--since` seven days back, and `--project all` only when you mean it.
-A run that defers continues the next time it is run, because scored prompts are kept.
+A run that defers continues the next time it is run, because scored prompts are kept. In Claude mode, 4,500 prompts are
+225 calls, and `doctor` counts them that way.
 
 **The labels** are the verdicts that the classifier trains on. A label is on a turn, named by its reference
 `<session prefix>:<turn>` (the prefix must name exactly one session and the turn must exist).
@@ -1116,29 +1342,41 @@ A run that defers continues the next time it is run, because scored prompts are 
 - `--confirm <ref> [<label>]` is the yes, with a different label when one is given. It needs an existing label.
 - `--pending` lists the labels that wait for a yes, oldest first, with each turn's first line (`--json`: `pending`).
 
-**The SessionEnd form.** `--auto` reads the hook's JSON on stdin and starts `friction --session <session_id> --quiet` as
+**The SessionEnd form.** `--auto` reads the hook's JSON on stdin. It starts `friction --session <session_id> --quiet` as
 a process of its own (its own process group, no stdin, stdout or stderr, never waited for), then returns at once. A hook
-that is killed does not take the scoring with it. The session id must be letters, digits and hyphens, at most 64;
-anything else starts nothing. It says nothing and always exits 0, except that a database that cannot be opened is
-said on stderr (`gopola: <the error>`); what else goes wrong is a `friction-failed` row
-(`the hook sent no session_id`, `invalid session id …`, `could not start: …`). The detached run also scores what earlier
-runs left, unless its own run deferred: up to five other sessions, newest first, whose latest row in the last 7 days is
-`deferred` or `failed` (a `did not finish` row under an hour old is a run in progress and is left alone). A row's
-scope is read as the one session it names, so a prefix that was typed by hand and the session's id are one session;
-a prefix that names none or several is left alone. It stops at the first deferral. When it cannot read the rows, it
-records a `friction-failed` row that says so, which `doctor` shows.
+that someone kills does not take the scoring with it. The detached run inherits the environment of the hook, so
+`GOPOLA_FRICTION_MODEL` reaches it. `--auto` refuses `--model`.
 
-Exit codes: `0` for the label forms that worked and for a scoring run that scored; `1` for a refused file, an unknown
-ref or label, two forms at once, no form, and a scoring run that deferred, failed or was skipped. Anything printed from
-transcript text or an Ollama message has its control, bidi and invisible characters written out as `\u{…}` (the full
-list is under [Privacy](#privacy)), so that it cannot move a terminal or hide text.
+The session id must be letters, digits and hyphens, at most 64. Anything else starts nothing. `--auto` says nothing and
+always exits 0. The one exception: when it cannot open the database, it says `gopola: <the error>` on stderr. What else
+goes wrong is a `friction-failed` row (`the hook sent no session_id`, `invalid session id …`, `could not start: …`).
+
+The detached run also scores what earlier runs left, unless its own run deferred or skipped. It takes up to five other
+sessions, newest first. Each one's latest row in the last 7 days is `deferred` or `failed`, or `skipped` for memory or a
+missing `ollama`. A `did not finish` row under an hour old is a run in progress. The run leaves it alone.
+
+gopola reads a row's scope as the one session it names. So a prefix that someone typed by hand and the session's id are
+one session. A prefix that names none or several is left alone. The catch-up stops at the first deferral or skip. When it
+cannot read the rows, it records a `friction-failed` row that says so, which `doctor` shows.
+
+Exit codes:
+
+- `0` for the label forms that worked, for a scoring run that scored, and for a skip for memory or a missing `ollama`.
+- `1` for a refused file, an unknown ref or label, two forms at once, no form, and a setting that gopola refuses
+  (`--model`, `GOPOLA_FRICTION_MODEL`).
+- `1` for a scoring run that deferred or failed, and for the macOS-only skip.
+
+gopola writes out the control, bidi and invisible characters of anything that it prints from transcript text or an
+Ollama message as `\u{…}` (the full list is under [Privacy](#privacy)). So they cannot move a terminal or hide text.
 
 ### `eval friction` (macOS)
 
-    gopola eval friction --dir <eval folder>
+    gopola eval friction --dir <eval folder> [--model local|claude[:<model>]]
 
-Scores friction mining on a folder of labelled prompts and prints ids and numbers, never a prompt's words. It opens
-no database. It needs Ollama up with d3 and the embedding model pulled, and takes the scoring lock.
+Scores friction mining on a folder of labelled prompts and prints ids and numbers, never a prompt's words. It opens no
+database and takes the scoring lock. In local mode, it needs d3 and the embedding model pulled. It starts Ollama when
+none answers, as [`friction`](#friction-local-macos) does. When memory is short, or there is no `ollama`, the eval ends
+with exit 1 and `eval friction skipped: <why>`, because an eval that measured nothing is not a pass.
 
 The folder holds `friction.jsonl`, one prompt per line with string `id`, `session_id` and `prompt` (other keys are
 ignored), and `friction-labels-confirmed.json`, an object of `"<id>": {"label": …}`. A `local/` folder beside them is
@@ -1155,13 +1393,39 @@ gives how many prompts a score of 0.5 or more flags, and the precision and recal
 method's AP over the committed prompts alone (those from `friction.jsonl`) and the done line, `FR-3 AP <ap> >= 0.6 on all
 prompts` (the AP that it judges, to four decimals, where the table rounds to three), as `pass` or `fail`.
 
-`--json` prints `prompts`, `committed`, `corrections`, `borderline`, `methods` (`d3`, `classifier` and `fr3`, each with
-`ap`, `top20_found` and `top20_k`; `d3` and `classifier` also `flags`, `precision` and `recall`), `committed_ap` (null
-when the committed prompts hold no correction) and `done_line` (`fr3_ap_at_least` and `pass`). Exit codes: `0` when it
-ran, a failed done line included; `1` without `--dir`, off macOS, when no prompt is a correction (there is nothing to
-measure), when another friction run holds the lock, when memory pressure is critical or unreadable, when d3 refuses a
-prompt, when a held-out session leaves the others without a correction or without a prompt that is not one, or with a
-malformed file in the folder.
+**Claude mode.** `--model claude[:<model>]` (or `GOPOLA_FRICTION_MODEL`) scores every prompt with that model, 20 to a
+call, as `friction` does in Claude mode. The eval sends every prompt of the folder to Claude, the `local/` rows too.
+Nothing local loads, and the eval reads no memory pressure, so it runs off macOS too.
+
+- The first row of the report is `claude`, in place of `d3`. The header says `scored by claude:<model> (<model ids>)`,
+  and the last line is the usage line (see [Model calls](#model-calls)).
+- The classifier and FR-3 need Ollama and the model that makes the vectors. The eval does not start Ollama for them. When Ollama
+  answers, the eval prints both rows, with the model's scores in place of d3's. If not, it prints
+  `classifier and FR-3: not scored` and the reason.
+- The done line judges the model's own average precision: `claude AP <ap> >= 0.6 on all prompts`.
+- When a prompt's answer still has the wrong shape after a call for that prompt alone, the eval fails and names the
+  row's id. It does the same when the call for that prompt alone fails and a control call answers.
+- A failed call stops the eval. It prints `eval friction stopped; spent so far: <usage line>` on stderr.
+- When the classifier fails, the table of the model's scores still prints. Then the eval prints the error and exits 1.
+
+`--json` prints these keys:
+
+- `prompts`, `committed`, `corrections`, `borderline`, `model` (`local` or `claude:<model>`) and `usage` (null in local
+  mode);
+- `methods`: `d3` (`claude` in Claude mode), `classifier` and `fr3`, each with `ap`, `top20_found` and `top20_k`. The
+  first two also have `flags`, `precision` and `recall`. A method that gopola did not score is absent;
+- `committed_ap`, null when the committed prompts hold no correction;
+- `done_line`: `fr3_ap_at_least` (`claude_ap_at_least` in Claude mode) and `pass`.
+
+Exit codes: `0` when it ran, a failed done line included. `1` in each of these cases:
+
+- there is no `--dir`, or the folder holds a malformed file;
+- no prompt is a correction, so there is nothing to measure;
+- another friction run holds the lock;
+- gopola refuses a setting, or a Claude call fails;
+- in local mode, the platform is not macOS, memory pressure is critical or unreadable, or d3 refuses a prompt;
+- in local mode, the eval skips for memory or a missing `ollama`;
+- a held-out session leaves the others without a correction, or without a prompt that is not one.
 
 ## Cloud sessions
 
